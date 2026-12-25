@@ -47,6 +47,34 @@ test('a trailing euro symbol keeps space-grouped ranges intact', () => {
   assert.deepEqual(range('1 200 - 1 500 € par mois'), [14400, 18000, 'EUR', 'year']);
 });
 
+test('a trailing zł, £ or Ft keeps space-grouped ranges intact too', () => {
+  assert.deepEqual(range('15 000 - 20 000 zł brutto miesięcznie'), [180000, 240000, 'PLN', 'year']);
+  assert.deepEqual(range('120 000 - 150 000 zł rocznie'), [120000, 150000, 'PLN', 'year']);
+  assert.deepEqual(range('45 000 - 55 000 £'), [45000, 55000, 'GBP', 'year']);
+  assert.deepEqual(range('45 000 to 55 000 £ per annum'), [45000, 55000, 'GBP', 'year']);
+  assert.deepEqual(range('800 000 - 1 200 000 Ft'), [800000, 1200000, 'HUF', 'year']);
+  assert.deepEqual(range('800000 - 1200000 Ft'), [800000, 1200000, 'HUF', 'year']);
+});
+
+test('a space-grouped number before a leading sign is not a lower bound', () => {
+  assert.deepEqual(range('Ref 12 345 - £40,000'), [40000, 40000, 'GBP', 'year']);
+  assert.deepEqual(range('Office 10 200 to £30 000 pa'), [30000, 30000, 'GBP', 'year']);
+});
+
+test('feet and words that hold the letters are not forints', () => {
+  assert.equal(parseCompText('6 000 ft ceiling'), null);
+  assert.equal(parseCompText('Warehouse of 5 000 - 6 000 ft'), null);
+  assert.equal(parseCompText('Warehouse of 5 000 - 6 000 Sq Ft'), null);
+  assert.equal(parseCompText('Shift 5 000 - 6 000 after training'), null);
+});
+
+test('Ft beside another currency is a place or a length, not forints', () => {
+  assert.deepEqual(range('$80K - $90K Ft Worth TX'), [80000, 90000, 'USD', 'year']);
+  assert.deepEqual(range('80K - 90K USD Ft Worth TX'), [80000, 90000, 'USD', 'year']);
+  assert.deepEqual(range('26 Ft Box Truck Driver $200 - $250 per day'), [52000, 65000, 'USD', 'year']);
+  assert.deepEqual(range('$25 - $30 per hour (26 Ft box truck)').slice(0, 3), [25, 30, 'USD']);
+});
+
 test('a sign set against the next figure leaves the number before it alone', () => {
   // A postcode, a zone or another figure before the sign is not part of the amount.
   assert.deepEqual(range('Administration Clerk, London, NW10 £22,000 per annum'), [22000, 22000, 'GBP', 'year']);
@@ -62,6 +90,12 @@ test('a sign set against the next figure leaves the number before it alone', () 
 test('the word euro or euros names the currency', () => {
   assert.deepEqual(range('Sueldo 45.000 - 60.000 euros al año'), [45000, 60000, 'EUR', 'year']);
   assert.deepEqual(range('Gehalt 45.000 - 60.000 Euro'), [45000, 60000, 'EUR', 'year']);
+});
+
+test('the word euro or euros marks space-grouped figures', () => {
+  assert.deepEqual(range('45 000 - 55 000 euros brut annuel'), [45000, 55000, 'EUR', 'year']);
+  assert.deepEqual(range('Gehalt 45 000 - 55 000 Euro'), [45000, 55000, 'EUR', 'year']);
+  assert.deepEqual(range('45 000 euros'), [45000, 45000, 'EUR', 'year']);
 });
 
 test('a decimal comma with no other notation still converts', () => {

@@ -71,3 +71,8 @@ test('a sign after a long run of space-grouped figures is found in linear time',
   // input took 616 ms at 32k characters and 2.3 s at 64k.
   assertLinear('grouped figures', normalizeEuropeanAmounts, (n) => `€120000; ${'100 '.repeat(n / 4)}nothing`, 6400, 64000);
 });
+
+test('a trailing sign after long digit runs or many ranges is read in linear time', () => {
+  assertLinear('digits before a sign', parseCompText, (n) => `${'1'.repeat(n)} Ft`);
+  assertLinear('grouped ranges before a sign', normalizeEuropeanAmounts, (n) => `${'100 000 - '.repeat(n / 10)}100 000 zł`, 6400, 64000);
+});
