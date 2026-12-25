@@ -1,6 +1,7 @@
 // @ts-check
 import { decodeEntities } from './_html-entities.mjs';
 import { htmlToText } from './_html-to-text.mjs';
+import { assertRssFeed } from './_rss.mjs';
 
 /** @typedef {import('./_types.js').Provider} Provider */
 /** @typedef {import('./_types.js').Job} Job */
@@ -170,6 +171,7 @@ export default {
     const feedUrl = assertPythonOrgUrl(FEED_URL);
     // redirect:'error' prevents SSRF via server-side redirects
     const text = await ctx.fetchText(feedUrl, { redirect: 'error' });
+    assertRssFeed('pythonorg', text);
     return parsePythonOrgFeed(text, fallbackCompany(entry));
   },
 };

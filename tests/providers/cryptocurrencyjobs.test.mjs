@@ -215,6 +215,22 @@ try {
   }
   if (threw?.message === 'network down') pass('cryptocurrencyjobs.fetch() throws when the feed fetch fails (dead board ≠ empty board)');
   else fail('cryptocurrencyjobs.fetch() swallowed a feed-fetch failure into []');
+
+  // A 200 that is not the feed must throw, not read as a live, empty board:
+  // scan.mjs records [] as reachable in portal-health.tsv (#2473).
+  const fetchBody = (body) => ccj.fetch({ name: 'CryptocurrencyJobs', provider: 'cryptocurrencyjobs' }, { fetchText: async () => body });
+  for (const [label, body] of [
+    ['an HTML challenge page', '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body></body></html>'],
+    ['a blank body', ''],
+    ['a feed cut off mid-item', sampleXml.slice(0, sampleXml.indexOf('</item>'))],
+  ]) {
+    const err = await fetchBody(body).then(() => null, (e) => e);
+    if (/^cryptocurrencyjobs: unexpected feed response/.test(err?.message)) pass(`cryptocurrencyjobs.fetch() throws on ${label}`);
+    else fail(`cryptocurrencyjobs.fetch() on ${label}: ${err ? err.message : 'did not throw'}`);
+  }
+  const emptyBoard = await fetchBody('<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Jobs</title></channel></rss>');
+  if (Array.isArray(emptyBoard) && emptyBoard.length === 0) pass('cryptocurrencyjobs.fetch() returns [] for a well-formed channel with no items');
+  else fail(`cryptocurrencyjobs.fetch() on an empty channel = ${JSON.stringify(emptyBoard)}`);
 } catch (e) {
   fail(`cryptocurrencyjobs provider tests crashed: ${e.message}`);
 }

@@ -1,5 +1,6 @@
 // @ts-check
 import { parseWpJobFeedItems, wpJobFeedItems } from './_wp-job-feed.mjs';
+import { assertRssFeed } from './_rss.mjs';
 /** @typedef {import('./_types.js').Provider} Provider */
 
 // Jobspresso provider - public WordPress jobs feed
@@ -62,6 +63,7 @@ export default {
     // redirect:'error' prevents SSRF via server-side redirects; combined with
     // assertJobspressoUrl above it keeps the request pinned to jobspresso.co.
     const text = await ctx.fetchText(feedUrl, { redirect: "error" });
+    assertRssFeed('jobspresso', text);
     return parseJobspressoFeed(text);
   },
 };

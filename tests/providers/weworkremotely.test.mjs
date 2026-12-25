@@ -197,6 +197,22 @@ try {
   } else {
     fail(`weworkremotely.fetch() normalized row = ${JSON.stringify(fetched[0])}`);
   }
+
+  // A 200 that is not the feed must throw, not read as a live, empty board:
+  // scan.mjs records [] as reachable in portal-health.tsv (#2473).
+  const fetchBody = (body) => weworkremotely.fetch({ name: 'WWR Board', provider: 'weworkremotely' }, { fetchText: async () => body });
+  for (const [label, body] of [
+    ['an HTML challenge page', '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body></body></html>'],
+    ['a blank body', ''],
+    ['a feed cut off mid-item', sample.slice(0, sample.indexOf('</item>'))],
+  ]) {
+    const err = await fetchBody(body).then(() => null, (e) => e);
+    if (/^weworkremotely: unexpected feed response/.test(err?.message)) pass(`weworkremotely.fetch() throws on ${label}`);
+    else fail(`weworkremotely.fetch() on ${label}: ${err ? err.message : 'did not throw'}`);
+  }
+  const emptyBoard = await fetchBody('<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Jobs</title></channel></rss>');
+  if (Array.isArray(emptyBoard) && emptyBoard.length === 0) pass('weworkremotely.fetch() returns [] for a well-formed channel with no items');
+  else fail(`weworkremotely.fetch() on an empty channel = ${JSON.stringify(emptyBoard)}`);
 } catch (e) {
   fail(`weworkremotely provider tests crashed: ${e.message}`);
 }

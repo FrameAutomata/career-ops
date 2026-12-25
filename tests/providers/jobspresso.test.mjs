@@ -191,6 +191,22 @@ try {
     fail(`description set for: ${noFullPost.map(([label]) => label).join(', ')}`);
   }
 
+  // A 200 that is not the feed must throw, not read as a live, empty board:
+  // scan.mjs records [] as reachable in portal-health.tsv (#2473).
+  const fetchBody = (body) => jobspresso.fetch({}, { fetchText: async () => body });
+  for (const [label, body] of [
+    ['an HTML challenge page', '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body></body></html>'],
+    ['a blank body', ''],
+    ['a feed cut off mid-item', xml.slice(0, xml.indexOf('</item>'))],
+  ]) {
+    const err = await fetchBody(body).then(() => null, (e) => e);
+    if (/^jobspresso: unexpected feed response/.test(err?.message)) pass(`jobspresso.fetch() throws on ${label}`);
+    else fail(`jobspresso.fetch() on ${label}: ${err ? err.message : 'did not throw'}`);
+  }
+  const emptyBoard = await fetchBody('<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Jobs</title></channel></rss>');
+  if (Array.isArray(emptyBoard) && emptyBoard.length === 0) pass('jobspresso.fetch() returns [] for a well-formed channel with no items');
+  else fail(`jobspresso.fetch() on an empty channel = ${JSON.stringify(emptyBoard)}`);
+
 } catch (e) {
   fail(`jobspresso provider tests crashed: ${e.message}`);
 }

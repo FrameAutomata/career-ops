@@ -3,6 +3,7 @@ import { decodeEntities } from './_html-entities.mjs';
 import { htmlToText } from './_html-to-text.mjs';
 import { normalizeEmploymentType } from './_employment-type.mjs';
 import { isAssignedCountryCode } from './_country.mjs';
+import { assertRssFeed } from './_rss.mjs';
 /** @typedef {import('./_types.js').Provider} Provider */
 
 // We Work Remotely provider - board-wide RSS feed
@@ -54,6 +55,7 @@ export default {
     // redirect:'error' prevents SSRF via server-side redirects; combined with
     // assertWwrUrl above it keeps the request pinned to weworkremotely.com.
     const text = await ctx.fetchText(feedUrl, { redirect: 'error' });
+    assertRssFeed('weworkremotely', text);
     return parseWwrFeed(text, fallbackCompany(entry));
   },
 };

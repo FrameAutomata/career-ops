@@ -13,6 +13,7 @@
 // the providers/rwfa.mjs pattern.
 
 import { decodeEntities } from './_html-entities.mjs';
+import { assertRssFeed } from './_rss.mjs';
 
 // The feed's generator double-encodes entities at the source (verified
 // 2026-07-30: the raw XML carries `Social Media &amp;amp; Growth Lead`), so a
@@ -214,6 +215,7 @@ export default {
     // board read as "live but empty", so portal-health never escalates and
     // coverage decays silently (same contract as meituan/tencent).
     const xml = await ctx.fetchText(FEED, { redirect: 'error' });
+    assertRssFeed('cryptocurrencyjobs', xml);
     return parseCryptocurrencyJobsRss(xml);
   },
 };

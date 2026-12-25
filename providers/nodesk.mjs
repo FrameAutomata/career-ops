@@ -1,5 +1,6 @@
 // @ts-check
 import { decodeEntities } from './_html-entities.mjs';
+import { assertRssFeed } from './_rss.mjs';
 /** @typedef {import('./_types.js').Provider} Provider */
 
 // NoDesk provider - board-wide RSS feed
@@ -51,6 +52,7 @@ export default {
     // redirect:'error' prevents SSRF via server-side redirects; combined with
     // assertNodeskUrl above it keeps the request pinned to nodesk.co.
     const text = await ctx.fetchText(feedUrl, { redirect: 'error' });
+    assertRssFeed('nodesk', text);
     return parseNodeskFeed(text, fallbackCompany(entry));
   },
 };

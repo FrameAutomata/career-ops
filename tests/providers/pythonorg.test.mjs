@@ -260,6 +260,22 @@ try {
   } else {
     fail(`pythonorg.fetch() returned ${fetched.length} jobs, expected 2`);
   }
+
+  // A 200 that is not the feed must throw, not read as a live, empty board:
+  // scan.mjs records [] as reachable in portal-health.tsv (#2473).
+  const fetchBody = (body) => pythonorg.fetch({ name: 'Python.org Board', provider: 'pythonorg' }, { fetchText: async () => body });
+  for (const [label, body] of [
+    ['an HTML challenge page', '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body></body></html>'],
+    ['a blank body', ''],
+    ['a feed cut off mid-item', sampleXml.slice(0, sampleXml.indexOf('</item>'))],
+  ]) {
+    const err = await fetchBody(body).then(() => null, (e) => e);
+    if (/^pythonorg: unexpected feed response/.test(err?.message)) pass(`pythonorg.fetch() throws on ${label}`);
+    else fail(`pythonorg.fetch() on ${label}: ${err ? err.message : 'did not throw'}`);
+  }
+  const emptyBoard = await fetchBody('<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Jobs</title></channel></rss>');
+  if (Array.isArray(emptyBoard) && emptyBoard.length === 0) pass('pythonorg.fetch() returns [] for a well-formed channel with no items');
+  else fail(`pythonorg.fetch() on an empty channel = ${JSON.stringify(emptyBoard)}`);
 } catch (err) {
   fail(`Unhandled error in pythonorg.test.mjs: ${err.message}\n${err.stack}`);
 }
