@@ -34,22 +34,26 @@
  * Default range: the current ISO week (Monday–Sunday), matching the
  * `isoWeek` convention already used by `stats.mjs`'s scan-run trends.
  *
- * Issue #2129 — github.com/santifer/career-ops
+ * Issue #2129 — github.com/career-ops-hq/career-ops
  */
 
-import { readFileSync, existsSync, readdirSync, mkdtempSync, writeFileSync, rmSync } from 'fs';
+import { readFileSync, existsSync, readdirSync, mkdtempSync, writeFileSync, rmSync, statSync } from 'fs';
 import { join, dirname } from 'path';
-import { fileURLToPath, pathToFileURL } from 'url';
-import * as yaml from 'js-yaml';
+import { fileURLToPath } from 'url';
+import { loadYaml } from './lib/yaml-document.mjs';
 
-// Only validateFlags: this module keeps its own flagValue (see below), so
-// importing the shared one too would shadow it.
-import { validateFlags } from './lib/cli-flags.mjs';
+import { validateFlags, flagValue } from './lib/cli-flags.mjs';
 import { localToday } from './lib/local-today.mjs';
+import { isMainModule } from './lib/is-main-module.mjs';
+import { getCareerOpsRoot } from './path-resolver.mjs';
 
-const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
-const DEFAULT_SESSIONS_DIR = join(CAREER_OPS, 'interview-prep', 'sessions');
-const DEFAULT_QUESTION_BANK_PATH = join(CAREER_OPS, 'interview-prep', 'question-bank.md');
+// The USER's data root. interview-prep/ is USER_PATHS in update-system.mjs, so
+// resolving it from this file's directory meant that with a data root configured
+// the digest looked in the checkout, found nothing, and said "no session files
+// fall inside this range" — blaming the dates for a directory it never opened.
+const DATA_ROOT = getCareerOpsRoot();
+const DEFAULT_SESSIONS_DIR = join(DATA_ROOT, 'interview-prep', 'sessions');
+const DEFAULT_QUESTION_BANK_PATH = join(DATA_ROOT, 'interview-prep', 'question-bank.md');
 
 const ROUND_ENUM = ['screen', 'hiring-manager', 'technical', 'system-design', 'behavioral', 'onsite', 'final'];
 
@@ -89,29 +93,6 @@ function inRange(dateStr, from, to) {
   return isValidDateStr(dateStr) && dateStr >= from && dateStr <= to;
 }
 
-/**
- * Value of a value-taking flag, accepting BOTH `--flag value` and `--flag=value`.
- *
- * `args.indexOf('--from')` is -1 for the `=` form, so a space-separated-only
- * lookup silently DISCARDS the bound the caller supplied and the digest then
- * reports a different week than the one that was asked for — the same silent
- * discard `computeWeeklyDigest` already refuses to perform for a half-supplied
- * range. company-history.mjs carries this same note and the same fix.
- *
- * @param {string[]} args - argv slice.
- * @param {string} flag - Flag name including leading dashes, e.g. '--from'.
- * @returns {string|undefined} The value, or undefined when the flag is absent.
- */
-export function flagValue(args, flag) {
-  // `--flag=value` first: indexOf() can't see it, so checking it second would
-  // let the space-separated lookup fall through and drop the value.
-  const eq = args.find((a) => a.startsWith(`${flag}=`));
-  if (eq) return eq.slice(flag.length + 1);
-  const idx = args.indexOf(flag);
-  if (idx === -1) return undefined;
-  return args[idx + 1];
-}
-
 // ── Session file parsing ────────────────────────────────────────────
 
 /**
@@ -123,12 +104,12 @@ export function flagValue(args, flag) {
  * @param {string} content - Raw session file text.
  */
 export function parseSessionFile(content) {
-  const text = String(content ?? '').replace(/\r\n/g, '\n');
+  const text = String(content ?? '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   const match = text.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
   if (!match) return null;
   let front;
   try {
-    front = yaml.load(match[1]) || {};
+    front = loadYaml(match[1]) || {};
   } catch {
     return null;
   }
@@ -187,14 +168,92 @@ export function loadSessions(dir = DEFAULT_SESSIONS_DIR) {
 // ── Question bank (best-effort, optional) ──────────────────────────
 
 /**
+ * Match a company name in a heading as a whole name, so "Meta" does not take
+ * the gaps under "Metabase". Scripts written without spaces are not a boundary
+ * problem: "株式会社" may follow the name directly. A run of Katakana is one
+ * word though, so "ソニー" does not match inside "パナソニー". Both sides are
+ * lowercased, since the `i` flag does not pair "İ" with "i̇".
+ */
+function wholeNamePattern(name) {
+  const lower = name.toLowerCase();
+  const word = String.raw`[[\p{L}\p{M}\p{N}]--[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Hangul}]]`;
+  const kana = String.raw`[[\p{L}\p{M}]&&\p{scx=Katakana}]`;
+  const before = new RegExp(`^${kana}`, 'v').test(lower) ? `(?<!${kana})` : '';
+  const after = new RegExp(`${kana}$`, 'v').test(lower) ? `(?!${kana})` : '';
+  const escaped = lower.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+  return new RegExp(`(?<!${word})${before}${escaped}${after}(?!${word})`, 'v');
+}
+
+/** Replace tabs with spaces. A tab goes to the next multiple of 4 columns. */
+function expandTabs(line) {
+  let out = '';
+  for (const ch of line) out += ch === '\t' ? ' '.repeat(4 - (out.length % 4)) : ch;
+  return out;
+}
+
+/** Column where a horizontal rule ("* * *") starts at the end of a line, or Infinity. */
+function ruleColumn(line) {
+  const mark = line.at(-1);
+  let start = Infinity;
+  let marks = 0;
+  if (mark !== '-' && mark !== '*') return start;
+  for (let i = line.length - 1; line[i] === mark || line[i] === ' '; i--) {
+    if (line[i] === mark) {
+      start = i;
+      marks += 1;
+    }
+  }
+  return marks >= 3 ? start : Infinity;
+}
+
+/**
+ * Returns a function that takes the lines of a Markdown text in order and tells
+ * whether each one belongs to a fenced code block. A fence marker may be
+ * indented at most 3 columns inside its container: the page, or the list item
+ * the line is in.
+ */
+function fenceTracker() {
+  // Content columns of the list items the current line is in, outermost first.
+  const items = [];
+  let fence = null;
+  return (rawLine) => {
+    const line = expandTabs(rawLine).trimEnd();
+    if (!line) return fence !== null;
+    let column = line.search(/\S/);
+    // A line left of the list item that holds the fence ends both.
+    if (fence && column < fence.base) fence = null;
+    if (fence) {
+      const text = line.slice(column);
+      if (/^(`+|~+)$/.test(text) && text.startsWith(fence.marker) && column - fence.base <= 3) fence = null;
+      return true;
+    }
+    while (items.length && items[items.length - 1] > column) items.pop();
+    const base = () => items[items.length - 1] ?? 0;
+    // "* * *" is a horizontal rule, not three list items.
+    const rule = ruleColumn(line);
+    for (let item; column < rule && column - base() <= 3 && (item = line.slice(column).match(/^([-*+]|\d{1,9}[.)])( +|$)/)); ) {
+      // The text starts one column after the marker if the item has none on
+      // this line, or if it is indented code (five or more spaces).
+      const spaces = item[2].length;
+      items.push(column + item[1].length + (spaces >= 1 && spaces <= 4 ? spaces : 1));
+      column += item[0].length;
+    }
+    const marker = line.slice(column).match(/^(`{3,}(?!.*`)|~{3,})/);
+    if (!marker || column - base() > 3) return false;
+    fence = { marker: marker[1], base: base() };
+    return true;
+  };
+}
+
+/**
  * Best-effort scan of question-bank.md for 🔴-tagged lines, associated with
  * a company by nearest preceding markdown heading. question-bank.md has no
  * fixed schema (candidate-edited free text seeded by `interview/debrief`),
- * so this is intentionally loose: any line containing 🔴 is treated as a
+ * so this is intentionally loose: any line with 🔴 outside a code block is a
  * gap entry, labelled with the line's own text (bullet/status markers
- * stripped), and attributed to whichever heading above it last matched one
- * of `companyNames` (case-insensitive substring match). Returns a Map of
- * lowercased company name -> array of gap-entry strings.
+ * stripped), and attributed to the innermost enclosing heading that names one
+ * of `companyNames` (case-insensitive, whole name). Returns a Map of company
+ * name -> array of gap-entry strings.
  *
  * @param {string} content - Raw question-bank.md text.
  * @param {string[]} companyNames - Company names to attribute gaps to (from
@@ -204,20 +263,31 @@ export function loadSessions(dir = DEFAULT_SESSIONS_DIR) {
 export function extractGapsByCompany(content, companyNames) {
   const byCompany = new Map();
   if (!content || !Array.isArray(companyNames) || companyNames.length === 0) return byCompany;
-  const lookup = companyNames.map((n) => ({ raw: n, lower: n.toLowerCase() }));
+  // Longest name first, so "Acme Labs" wins over "Acme" in a heading that names it.
+  const lookup = [...companyNames]
+    .sort((a, b) => b.length - a.length)
+    .map((name) => ({ name, pattern: wholeNamePattern(name) }));
+  // The headings the current line sits under, outermost first.
+  const open = [];
   let currentCompany = null;
+  const inFence = fenceTracker();
   for (const rawLine of String(content).replace(/\r\n/g, '\n').split('\n')) {
     const line = rawLine.trim();
     if (!line) continue;
-    if (/^#{1,6}\s/.test(line)) {
-      const headingText = line.replace(/^#{1,6}\s*/, '').toLowerCase();
-      const found = lookup.find((c) => headingText.includes(c.lower));
-      if (found) currentCompany = found.raw;
-      // A heading that doesn't match a known in-range company just means
-      // we're now inside an unrelated section — leave currentCompany as-is
-      // only if it's genuinely a sub-heading; safer to clear so an old
-      // company's gaps don't leak into a differently-headed section.
-      else currentCompany = null;
+    // "## install" inside a code block is a comment, not a heading, and a 🔴
+    // there is part of an example, not a gap.
+    if (inFence(rawLine)) continue;
+    const heading = line.match(/^(#{1,6})(?:\s+(.*))?$/);
+    if (heading) {
+      const level = heading[1].length;
+      while (open.length && open[open.length - 1].level >= level) open.pop();
+      const found = lookup.find((c) => c.pattern.test((heading[2] ?? '').toLowerCase()));
+      // A sub-heading that names no in-range company ("### System design") is
+      // still inside the section above it. One at the same or a higher level
+      // closed that section, so an old company's gaps don't leak past it.
+      const company = found ? found.name : open[open.length - 1]?.company ?? null;
+      open.push({ level, company });
+      currentCompany = company;
       continue;
     }
     if (line.includes('🔴') && currentCompany) {
@@ -373,6 +443,8 @@ function printSummary(result) {
       ? '(interview-prep/sessions/ not found)'
       : '(no session files fall inside this range)';
     console.log(`No interviews recorded in this range ${reason}.`);
+    console.log('This reads interview notes in interview-prep/sessions, not job-scan results. A scan saves new roles to data/pipeline.md, or to CAREER_OPS_PIPELINE when set.');
+    console.log('Example: node scan.mjs');
     console.log('');
     return;
   }
@@ -465,6 +537,10 @@ async function runSelfTest() {
     'date: 2026-07-21',
     'interviewer_role: Senior HR Partner',
     'source: debrief',
+    'format: panel',
+    'people_on_call: 3',
+    'tone: structured-formal',
+    'candidate_comfort: "3/5, a bit stiff"',
     '---',
     '',
     '## Q1',
@@ -484,6 +560,7 @@ async function runSelfTest() {
     check(parsed.role === 'Instructional Designer', 'role extracted');
     check(parsed.round === 'behavioral' && ROUND_ENUM.includes(parsed.round), 'round extracted and in enum');
     check(parsed.date === '2026-07-21', 'date extracted');
+    check(parsed.company === 'Acme Corp', 'optional format/tone front-matter keys do not break parsing');
     check(parsed.competencyTags.length === 3, 'all competency tags collected across Q&A pairs');
     check(parsed.competencyTags.filter((t) => t === 'stakeholder-management').length === 2, 'repeated tag counted once per occurrence');
   }
@@ -696,10 +773,14 @@ const USAGE = `Usage:
   node weekly-digest.mjs --self-test            # run the built-in fixtures
   node weekly-digest.mjs --help                 # show this message
 
+Reads interview notes in interview-prep/sessions. It does not list jobs from a scan.
+node scan.mjs saves new roles to data/pipeline.md (or CAREER_OPS_PIPELINE).
+node scan.mjs --dry-run previews them and saves nothing.
+
 Both bounds are optional; supplying one without the other is rejected rather
 than silently widened.`;
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   const args = process.argv.slice(2);
 
   // The script had no --help and no unrecognized-flag check at all, so a
@@ -714,7 +795,38 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // gap; it only changes the --from/--to message in the same edge case, from
   // "Invalid --from/--to date" to "requires a value" — still a clear, non-zero
   // exit either way.
-  validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: VALUE_FLAGS, requireOperand: true });
+  validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: VALUE_FLAGS, requireOperand: true, rejectPositionals: true });
+
+  // `--dir ""` (a shell variable that expanded to nothing) passes
+  // requireOperand, which catches only `--dir=` and a swallowed flag. Read as
+  // absent, it digested the default folder instead of the one asked for.
+  // Checked before --self-test, as requireOperand is, so `--self-test --dir ""`
+  // fails the same way `--self-test --dir=` does.
+  const dirValue = flagValue(args, '--dir');
+  if (dirValue === '') {
+    console.error('Error: --dir requires a value');
+    process.exit(1);
+  }
+
+  // An explicit --dir names the sessions to digest, so a folder that does not
+  // exist is an error. Read as empty, it printed "No interviews recorded in
+  // this range (interview-prep/sessions/ not found)", naming the default folder
+  // rather than the one given. Only the default may be absent (no sessions yet).
+  // Same rule as rejection-latency (#7840) and process-quality (#7781).
+  // Checked here, beside the empty-value guard, so `--self-test --dir <missing>`
+  // names the folder instead of running the fixtures and exiting 0 (#8104).
+  if (dirValue) {
+    try {
+      const info = statSync(dirValue, { throwIfNoEntry: false });
+      if (!info?.isDirectory()) {
+        console.error(info ? `  --dir is not a directory: ${dirValue}` : `  --dir not found: ${dirValue}`);
+        process.exit(1);
+      }
+    } catch (err) {
+      console.error(`  Cannot access --dir ${dirValue} (${err.code || err.message}).`);
+      process.exit(1);
+    }
+  }
 
   if (args.includes('--self-test')) {
     await runSelfTest();
@@ -723,7 +835,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const summaryMode = args.includes('--summary');
   const from = flagValue(args, '--from');
   const to = flagValue(args, '--to');
-  const dirValue = flagValue(args, '--dir');
   const sessionsDir = dirValue ? dirValue : DEFAULT_SESSIONS_DIR;
 
   // `!== undefined`, not truthiness: an explicitly EMPTY bound (`--from=`) is a
@@ -732,6 +843,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // session — silently widening the window instead of reporting the mistake.
   if ((from !== undefined && !isValidDateStr(from)) || (to !== undefined && !isValidDateStr(to))) {
     console.error('  Invalid --from/--to date — expected YYYY-MM-DD');
+    console.error('  Example: node weekly-digest.mjs --summary --from 2026-07-20 --to 2026-07-26');
     process.exit(1);
   }
 

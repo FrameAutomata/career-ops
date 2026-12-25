@@ -24,9 +24,12 @@ Supported inputs:
 1. `/career-ops email {report-number-or-slug}`
    - Load the matching `reports/{NNN}-*.md`.
    - Use the report header, score, archetype, PDF status, and evaluation content.
-   - If `data/pdf-index.tsv` contains a PDF for that report, mention it as the CV
-     attachment candidate. If no PDF is indexed, say that the CV should be
-     generated first via `/career-ops pdf {slug}` or attached manually.
+   - If `data/pdf-index.tsv` contains a row for that report, use that same row's
+     HTML companion to align the fit points with the tailored CV and mention its
+     PDF as the attachment candidate. If no usable tailored HTML is indexed,
+     select fit points from `cv.md`. If no PDF is indexed, say that the CV
+     should be generated first via `/career-ops pdf {slug}` or attached
+     manually.
 
 2. `/career-ops email {pasted JD}`
    - Use the pasted JD directly.
@@ -68,6 +71,7 @@ Read:
 - `article-digest.md` if it exists
 - `modes/_writing.md` — shared writing guidance (Voice DNA guardrail, Writing Style calibration, Professional Writing rules). An application email is candidate-facing prose, the same category that module governs (#2006)
 - `modes/_profile.md` if it exists
+- If `modes/_profile.md` has no `## Writing Style` section and `writing-samples/` holds a file other than `README.md`, run the Writing Style calibration in `modes/_writing.md` and write it to `modes/_profile.md` before drafting
 - `modes/_custom.md` if it exists
 - `voice-dna.md` if it exists, for writing style only
 - The selected report if invoked by report number or slug
@@ -87,6 +91,28 @@ user's own rules.
 `_writing.md` governs wording only. This mode's output contract — variants,
 attachment checklist, subject/body structure, the draft-only rule — is set here
 and is not affected by it.
+
+### Tailored CV alignment source
+
+For an invocation resolved to a report, normalize the report number when
+matching `data/pdf-index.tsv` (`008` and `8` are the same report). Ignore blank
+and comment rows. The manifest writer keeps one current row per report; if a
+hand-edited manifest contains duplicates, use the last matching row.
+
+Resolve the row's workspace-relative `pdf` and `html` columns against the
+workspace root (the directory that contains `data/`), matching the base used by
+the manifest writer. Use the HTML companion, never the PDF, as the readable
+representation of the attached CV. It is usable only when the resolved HTML
+path exists and is a file. Do not guess a similarly named file or silently use
+an artifact belonging to the same company but a different report.
+
+The tailored HTML is an **alignment guide, not a new source of truth**. It may
+control which supported bullets are selected and how they are ordered or
+framed, but every fact in the email must still be verified against the primary
+source-of-truth files above. If the row is absent, malformed, or its HTML file
+is unavailable, fall back explicitly to `cv.md` for fit-point selection. The
+PDF path may still be shown in the attachment checklist when that file exists,
+but never claim the body was aligned to it without a readable HTML companion.
 
 ### Profile fields
 
@@ -140,11 +166,21 @@ Step 4 (attachment checklist) — the reader already has the application; these
 emails exist to unblock a process or reopen a scheduling gap, not to sell —
 and follow the dedicated sections below instead of the Step 5 structures.
 
+For `hr_application` and `cold_application`, apply the employer-policy check
+in `modes/_writing.md` → **AI-use disclosure** before drafting. Use any posting
+text available in the current context, including the archived JD for a report.
+
 ---
 
 ## Step 3 — Extract Fit Points
 
-From the report/JD and source-of-truth files, select 2-3 fit points:
+From the report/JD and source-of-truth files, select 2-3 fit points. When the
+Tailored CV alignment source resolved a usable HTML companion, prefer the
+proof points and emphasis present in that artifact so the body describes the
+CV being attached. Otherwise, use `cv.md` as the selection source and say that
+HTML alignment was unavailable and `cv.md` was used before presenting the
+draft. A missing HTML alignment source does not by itself mean the tailored PDF
+is missing.
 
 - One role-to-profile match: stack, domain, workflow, product type, or delivery
   style.
@@ -176,6 +212,11 @@ Attachments to include:
 Rules:
 - If `application_email.include_attachment_checklist` is `false`, omit this
   checklist.
+- For a report-based invocation, keep the PDF candidate from the selected
+  manifest row. When that row has a usable HTML companion, let it guide Step 3.
+  When it does not, use `cv.md` for Step 3 as described above, but still show
+  that row's PDF when the resolved PDF path exists. Do not select the prose
+  source and attachment from different rows.
 - Mention only files that exist or are indexed. Do not claim a cover letter
   exists unless it does.
 - Do not attach files or send anything.
@@ -183,6 +224,10 @@ Rules:
 ---
 
 ## Step 5 — Draft Structure
+
+For `hr_application` and `cold_application`, include the optional note from
+`modes/_writing.md` → **AI-use disclosure** at the end of the body before
+the contact block and signature. Omit it from referral and process emails.
 
 Always output:
 
@@ -239,6 +284,7 @@ Before drafting, ask for whatever is missing:
    date.
 5. **Which contact addresses are visible** to the candidate: prior email
    threads, ATS notification sender, addresses on the posting or careers page.
+6. **Whether they have a screenshot** of the failure.
 
 ### Draft structure
 
@@ -262,7 +308,7 @@ Include in the failure description:
 - Timestamp + timezone of the attempt(s)
 - The step and the exact failure behavior (error text verbatim if any)
 - What was already retried
-- "Screenshot available on request" — mention it, never attach unprompted
+- "Screenshot available on request" — only when the candidate confirmed they have one; never attach unprompted
 
 ### Contact triage — picking the least-wrong address
 
@@ -321,8 +367,8 @@ I'm partway through the application process for {Role} ({REQ-ID}) and hit a
 technical issue I can't get past: {broken step} fails on every attempt.
 {Exact observed behavior — quote error text verbatim only if one exists;
 otherwise describe what happens: the page reloads, keeps spinning, shows no
-slots} (tried {date + time + timezone}, {what was retried}). A screenshot is
-available if useful.
+slots} (tried {date + time + timezone}, {what was retried}). {Only when the
+candidate has one: A screenshot is available if useful.}
 
 Could someone schedule the interview manually? Happy to take any slot that
 works for the team.
@@ -420,9 +466,8 @@ Best,
 
 ## Language
 
-- Match the JD/report language.
-- If the JD is Chinese, use Simplified Chinese.
-- If the company/recruiter language is unknown, default to the user's language.
+- Write the subject and body in `language.output` from `config/profile.yml` (EN
+  when unset), whatever the language of the JD or report.
 - Keep the subject line in the same language as the body unless the user asks
   otherwise.
 
@@ -434,7 +479,7 @@ Default behavior:
 - Include contact block for direct application emails.
 - Omit phone in short social outreach; this mode is not short social outreach.
 
-Use:
+Translate the contact heading, labels and preference line into `language.output`. Keep the contact details unchanged. Example in Chinese:
 
 ```text
 联系方式：
@@ -462,7 +507,7 @@ only.
 **Contact channel preference:** If `application_email.include_contact_block` is
 `true` (or absent/default), check `contact_preferences.preferred_channel` in
 `config/profile.yml`. If it is absent or set to `"either"`, the contact block
-stays exactly as above — no change. If it is set to `"email"` or `"phone"`, add
+uses the localized labels without a preference line. If it is set to `"email"` or `"phone"`, add
 one short line directly under the contact block naming that preference, e.g.:
 
 ```text
@@ -502,8 +547,11 @@ Return in this order:
    - `Source: report {NNN}` or `Source: pasted JD`
    - Variant
    - Language
-2. Attachment checklist, unless disabled
+2. Attachment checklist, unless disabled or the variant is `process_stuck` or
+   `confirmed_time_noshow` (Step 2)
 3. Subject and email body
 4. One-line note with any missing inputs or assumptions
 
-Do not write files unless the user explicitly asks to save the draft.
+Do not write files unless the user explicitly asks to save the draft. The one
+exception is the Writing Style calibration in Step 1, which writes
+`modes/_profile.md`.

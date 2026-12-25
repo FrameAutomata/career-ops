@@ -42,28 +42,32 @@
  *      node rejection-latency.mjs --tracker path/to/applications.md
  *      node rejection-latency.mjs --self-test
  *
- * Issue #2013 — github.com/santifer/career-ops
+ * Issue #2013 — github.com/career-ops-hq/career-ops
  */
 
 import { readFileSync, existsSync } from 'fs';
 import { join, dirname } from 'path';
-import { fileURLToPath, pathToFileURL } from 'url';
-import * as yaml from 'js-yaml';
+import { fileURLToPath } from 'url';
+import { loadYaml } from './lib/yaml-document.mjs';
 
-import { parseActiveInterviews } from './process-quality.mjs';
-import { resolveColumns, parseTrackerRow } from './tracker-parse.mjs';
+import { parseActiveInterviews, findColumn } from './process-quality.mjs';
+import { resolveColumns, parseTrackerRow, normalizeTextKey } from './tracker-parse.mjs';
+import { isPlaceholderCompany } from './lib/placeholder-cell.mjs';
+import { companiesMatchIgnoringCorporateForm } from './tracker-utils.mjs';
 import { roleFuzzyMatch } from './role-matcher.mjs';
 import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
 import { localToday } from './lib/local-today.mjs';
+import { parseDate } from './lib/parse-date.mjs';
+import { isMainModule } from './lib/is-main-module.mjs';
+import { getCareerOpsRoot, getProfilePath, resolveTrackerPath } from './path-resolver.mjs';
 
 const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
-const DEFAULT_ACTIVE_INTERVIEWS_PATH = existsSync(join(CAREER_OPS, 'data/active-interviews.md'))
-  ? join(CAREER_OPS, 'data/active-interviews.md')
-  : join(CAREER_OPS, 'active-interviews.md');
-const DEFAULT_TRACKER_PATH = existsSync(join(CAREER_OPS, 'data/applications.md'))
-  ? join(CAREER_OPS, 'data/applications.md')
-  : join(CAREER_OPS, 'applications.md');
-const PROFILE_FILE = process.env.CAREER_OPS_PROFILE || join(CAREER_OPS, 'config/profile.yml');
+const DATA_ROOT = getCareerOpsRoot();
+const DEFAULT_ACTIVE_INTERVIEWS_PATH = existsSync(join(DATA_ROOT, 'data/active-interviews.md'))
+  ? join(DATA_ROOT, 'data/active-interviews.md')
+  : join(DATA_ROOT, 'active-interviews.md');
+export const DEFAULT_TRACKER_PATH = resolveTrackerPath(DATA_ROOT);
+const PROFILE_FILE = getProfilePath();
 
 export const DEFAULT_COURTESY_DAYS = 30;
 
@@ -128,14 +132,6 @@ const cliCourtesyDays = argValue('--courtesy-days');
 const cliToday = argValue('--today');
 
 // --- Date helpers (same conventions as detect-reposts.mjs) ---
-export function parseDate(dateStr) {
-  const iso = String(dateStr || '').trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
-  const date = new Date(`${iso}T00:00:00Z`);
-  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== iso) return null;
-  return date;
-}
-
 // Extract a YYYY-MM-DD date from a free-form Date/Time cell
 // (e.g. "2026-06-01 14:00 EST" → 2026-06-01). Returns null when the cell
 // contains no valid date.
@@ -158,26 +154,66 @@ function isoDay(date) {
 }
 
 // --- Company key ---
-// Case-folded, punctuation-free, script-preserving (NFKC first) — the same
-// normalization idea as tracker-parse.mjs's normalizeVia, applied to company
-// names so "Acme Corp." in active-interviews.md matches "Acme Corp" in the
-// tracker without depending on the candidate's punctuation habits.
+// Case-folded, punctuation-free, script-preserving — so "Acme Corp." in
+// active-interviews.md matches "Acme Corp" in the tracker without depending on
+// the candidate's punctuation habits.
+//
+// Delegates to tracker-parse.mjs's normalizeTextKey rather than keeping a local
+// regex. The local one was `[^\p{L}\p{N}]` — no \p{M} — which strips COMBINING
+// MARKS. Latin survives that because NFKC precomposes its accents, which is why
+// it read as correct; scripts whose vowel signs have no precomposed form do not:
+//
+//     कंपनी लिमिटेड  ->  कपनलमटड     (every vowel sign and the anusvara gone)
+//     บริษัท          ->  บรษท         (Thai for "company")
+//
+// So two distinct Hindi employers differing only in vowel signs keyed the same,
+// and one employer spelled identically on both sides could key differently from
+// itself. career-ops ships modes/hi and modes/ar as supported markets.
+//
+// normalizeTextKey is the version that has been paid for. It keeps \p{M}, and
+// it strips the U+0307 that lowercasing a Turkish dotted İ leaves behind
+// (#2705/#2736) while deliberately NOT using NFD — decomposing first would
+// collapse Żubr/Zubr, Ėmė/Eme and Ġenerali/Generali. The local regex got
+// İstanbul right only by accident, because it threw away every mark.
 export function companyKey(name) {
-  return String(name || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  return normalizeTextKey(name);
 }
 
-// Case-insensitive column lookup for candidate-edited markdown headers
-// ("Notes" vs "notes" vs " Notes ") — same convention as process-quality.mjs.
-function findColumn(row, name) {
-  const key = Object.keys(row || {}).find(k => k.trim().toLowerCase() === name);
-  return key ? String(row[key] ?? '') : '';
+/**
+ * The identity a row groups under, once a placeholder employer is accounted for.
+ *
+ * Mirrors process-quality.mjs:190-205, which solved this first and for the same
+ * data. A `?` employer names nothing, but a `?` row that names its CHANNEL does
+ * identify something the user can act on: every round brokered by one agency is
+ * one relationship, and that is the thing going quiet. So the channel becomes
+ * the bucket, and a row naming neither employer nor channel supports no
+ * per-company claim at all.
+ *
+ * The prefix is ALWAYS `?`, never the cell's own spelling. isPlaceholderCompany
+ * accepts `?`, `—`, `-` and an empty cell, and they all mean the same thing —
+ * but keeping them verbatim would key `— (via Hays)` apart from `? (via Hays)`
+ * and split one channel's totals, which is this file's own bug in miniature.
+ *
+ * @param {string} company
+ * @param {string} via - The `via=` channel, or '' when the row has none.
+ * @returns {{key: string, label: string}|null} null when the row identifies nothing.
+ */
+export function groupIdentity(company, via) {
+  if (!isPlaceholderCompany(company)) {
+    const key = companyKey(company);
+    return key ? { key, label: String(company).trim() } : null;
+  }
+  const channel = String(via || '').trim();
+  if (!channel || isPlaceholderCompany(channel)) return null;
+  const label = `? (via ${channel})`;
+  return { key: `?via:${companyKey(channel)}`, label };
 }
 
 // --- Profile / jurisdiction resolution ---
 export function loadProfile(profilePath = PROFILE_FILE) {
   if (!profilePath || !existsSync(profilePath)) return {};
   try {
-    return yaml.load(readFileSync(profilePath, 'utf-8')) || {};
+    return loadYaml(readFileSync(profilePath, 'utf-8')) || {};
   } catch {
     return {};
   }
@@ -197,12 +233,62 @@ export function parseTrackerInterviewRows(content) {
     if (!row) continue;
     const status = String(row.status || '').replace(/\*\*/g, '').trim().toLowerCase();
     if (status !== 'interview') continue;
-    const key = companyKey(row.company);
-    if (!key) continue;
-    if (!byCompany.has(key)) byCompany.set(key, []);
-    byCompany.get(key).push(row);
+    // A placeholder employer that names its channel groups under that channel;
+    // one that names neither identifies nothing and is reported by
+    // placeholderInterviewRows instead of being dropped in silence.
+    const identity = groupIdentity(row.company, row.via);
+    if (!identity) continue;
+    if (!byCompany.has(identity.key)) byCompany.set(identity.key, []);
+    byCompany.get(identity.key).push({ ...row, groupLabel: identity.label });
   }
   return byCompany;
+}
+
+/**
+ * Interview-state tracker rows this signal CANNOT see, because their employer
+ * cell is a placeholder rather than a name.
+ *
+ * companyKey() keeps only letters, marks and digits, so `?` — the documented
+ * marker for an undisclosed end employer (#1596) — normalizes to the empty
+ * string and parseTrackerInterviewRows' `if (!key) continue` discards the row.
+ * The same goes for the `—`/`-` no-data sentinels.
+ *
+ * Dropping them is defensible; dropping them SILENTLY is not. This check exists
+ * to flag applications that have gone quiet, and agency-brokered roles — the
+ * ones that carry `?` plus a `via=` field — are where the candidate has the
+ * least visibility and ghosting is most common. A report that quietly omits
+ * them reads as "nothing is overdue" rather than "I did not look at these".
+ *
+ * Counting rather than guessing an identity is deliberate. Every `?` row says
+ * `?` on both sides, so joining them to active-interviews.md by company would
+ * match each one against all the others — a wrong answer in place of a stated
+ * gap. Naming the gap is the honest result until the rows carry something that
+ * can identify them (a `via=` agency, or a req ID in notes).
+ *
+ * Separate from parseTrackerInterviewRows rather than folded into its return so
+ * that function's Map contract is untouched — two internal callers and
+ * tests/local-today-gates.test.mjs consume it as a plain Map.
+ *
+ * @param {string} content - Raw tracker markdown.
+ * @returns {object[]} The excluded rows, in file order.
+ */
+export function placeholderInterviewRows(content) {
+  if (typeof content !== 'string' || !content.trim()) return [];
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const colmap = resolveColumns(lines);
+  const excluded = [];
+  for (const line of lines) {
+    const row = parseTrackerRow(line, colmap);
+    if (!row) continue;
+    const status = String(row.status || '').replace(/\*\*/g, '').trim().toLowerCase();
+    if (status !== 'interview') continue;
+    // Only rows that identify NOTHING. A placeholder employer with a via=
+    // channel now groups under that channel, so counting it here would report
+    // an exclusion that no longer happens — and would keep telling the user to
+    // add a via= they already added.
+    if (!groupIdentity(row.company, row.via)) excluded.push(row);
+  }
+  return excluded;
 }
 
 // --- Blacklist suggestion (suggestion-only, #1742/#1856) ---
@@ -253,12 +339,23 @@ export function computeRejectionLatency(interviewRows, trackerByCompany, opts = 
   // on each individual interview-round line (#2014 CodeRabbit).
   const byApplication = new Map(); // key: sorted tracker row numbers joined with ','
   const companiesSeen = new Set();
+  // Interview rounds whose employer AND channel are both placeholders. They
+  // cannot be attributed, and the caller has to be able to say so.
+  const placeholderRounds = [];
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
     const company = findColumn(row, 'company').trim();
     if (!company) continue;
-    const cKey = companyKey(company);
-    if (!cKey) continue;
+    // Same treatment as the tracker side, because THIS is the side the flags
+    // come from: a `?` round dropped here produces no flag even when its
+    // tracker row grouped fine. Reported rather than skipped, for the same
+    // reason — an omission the user cannot see reads as "nothing is overdue".
+    const identity = groupIdentity(company, findColumn(row, 'via'));
+    if (!identity) {
+      placeholderRounds.push(row);
+      continue;
+    }
+    const cKey = identity.key;
 
     const dateCell = findColumn(row, 'date/time') || findColumn(row, 'date');
     const date = extractDate(dateCell);
@@ -270,7 +367,10 @@ export function computeRejectionLatency(interviewRows, trackerByCompany, opts = 
 
     const role = findColumn(row, 'role').trim();
 
-    const companyRows = tracker.get(cKey);
+    const companyRows = tracker.get(cKey)
+      ?? [...tracker.values()]
+        .filter(group => companiesMatchIgnoringCorporateForm(company, group[0].company))
+        .flat();
     if (!companyRows || companyRows.length === 0) {
       // No tracker row still in Interview state for this company at all →
       // either a response was recorded (Responded/Offer/Rejected — nothing
@@ -303,7 +403,11 @@ export function computeRejectionLatency(interviewRows, trackerByCompany, opts = 
 
     const appKey = trackerRows.map(r => r.num).sort((a, b) => a - b).join(',');
     if (!byApplication.has(appKey)) {
-      byApplication.set(appKey, { company, role, lastDate: date, trackerRows });
+      // identity.label, not the raw cell. For a placeholder employer that is
+      // `? (via Hays)`, which is what the report prints AND what the blacklist
+      // suggestion row carries — a bare `?` there would be a do-not-apply entry
+      // naming no company, and data/blacklist.md is matched by name.
+      byApplication.set(appKey, { company: identity.label, role, lastDate: date, trackerRows });
     } else {
       const entry = byApplication.get(appKey);
       if (date > entry.lastDate) {
@@ -347,7 +451,14 @@ export function computeRejectionLatency(interviewRows, trackerByCompany, opts = 
     return a.company.localeCompare(b.company);
   });
 
-  return { flags, warnings, companiesChecked: companiesSeen.size };
+  if (placeholderRounds.length) {
+    warnings.push(
+      `${placeholderRounds.length} interview round${placeholderRounds.length === 1 ? '' : 's'} in `
+      + 'data/active-interviews.md could not be attributed: the employer cell is a placeholder and '
+      + 'no via= channel is set, so there is nothing to group by. Adding via= groups them under that channel.',
+    );
+  }
+  return { flags, warnings, companiesChecked: companiesSeen.size, placeholderRounds: placeholderRounds.length };
 }
 
 // --- File loading (CRLF normalized at read time — this repo's CRLF bug class) ---
@@ -364,7 +475,16 @@ function printSummary(result, meta) {
   console.log(`${'='.repeat(78)}\n`);
 
   if (result.flags.length === 0) {
-    console.log('  No post-interview silence exceeded the configured thresholds.\n');
+    // An all-clear only where everything was actually assessed. With rows this
+    // check could not attribute, "nothing exceeded the thresholds" is a claim
+    // about a subset printed as though it covered the whole file — the exact
+    // silence this change exists to remove, restated one line higher.
+    const unassessed = (meta.placeholderApplicationsExcluded || 0) + (result.placeholderRounds || 0);
+    if (unassessed === 0) {
+      console.log('  No post-interview silence exceeded the configured thresholds.\n');
+    } else {
+      console.log(`  Nothing flagged among the applications this check could assess — ${unassessed} could not be (see below).\n`);
+    }
   } else {
     const header =
       '  ' +
@@ -561,19 +681,39 @@ function runSelfTest() {
 }
 
 // --- Run (CLI only; guarded so the module is safely importable for tests) ---
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   if (selfTestMode) {
     runSelfTest();
   }
 
+  // A non-numeric --courtesy-days used to hit Number.parseInt's trailing-junk
+  // tolerance or NaN fallback, so `--courtesy-days abc` and `--courtesy-days -5`
+  // ran at the default 30, and `--courtesy-days 2.5` / `--courtesy-days 10x`
+  // silently became 2 and 10 — a threshold the caller never set, reported as
+  // fact at exit 0. Same class as interview-jd-terms' --top (#8260).
+  if (cliCourtesyDays !== null && (!/^\d+$/.test(cliCourtesyDays) || !Number.isSafeInteger(Number(cliCourtesyDays)) || Number(cliCourtesyDays) < 1)) {
+    console.error(`--courtesy-days must be a positive integer no larger than ${Number.MAX_SAFE_INTEGER}, got "${cliCourtesyDays}".`);
+    process.exit(2);
+  }
   const profile = loadProfile();
-  const profileCourtesy = Number.parseInt(profile.rejection_latency?.courtesy_days, 10);
-  const cliCourtesy = Number.parseInt(cliCourtesyDays, 10);
+  const profileCourtesyRaw = profile.rejection_latency?.courtesy_days;
+  const profileCourtesy = Number.parseInt(profileCourtesyRaw, 10);
+  if (profileCourtesyRaw !== undefined && profileCourtesyRaw !== null
+      && (!/^\d+$/.test(String(profileCourtesyRaw).trim()) || Number(profileCourtesyRaw) < 1)) {
+    const cliWins = cliCourtesyDays !== null && Number.parseInt(cliCourtesyDays, 10) > 0;
+    console.error(`rejection-latency: config/profile.yml rejection_latency.courtesy_days must be a positive whole number; ${cliWins ? `ignored, --courtesy-days ${Number.parseInt(cliCourtesyDays, 10)} is used` : `using the default of ${DEFAULT_COURTESY_DAYS} days`}.`);
+  }
+  const cliCourtesy = cliCourtesyDays === null ? NaN : Number.parseInt(cliCourtesyDays, 10);
   const courtesyDays = Number.isFinite(cliCourtesy) && cliCourtesy > 0
     ? cliCourtesy
-    : (Number.isFinite(profileCourtesy) && profileCourtesy > 0 ? profileCourtesy : DEFAULT_COURTESY_DAYS);
+    : (Number.isFinite(profileCourtesy) && profileCourtesy > 0 && /^\d+$/.test(String(profileCourtesyRaw).trim()) ? profileCourtesy : DEFAULT_COURTESY_DAYS);
 
-  let today = new Date();
+  // The local day, the default computeRejectionLatency() documents. Passing
+  // `new Date()` bypassed it: that default applies only when no Date is
+  // given, and daysBetween() reads a Date's UTC day, so the CLI counted from
+  // the UTC day and flagged (or missed) a company a day early everywhere the
+  // two days differ.
+  let today = parseDate(localToday());
   if (cliToday) {
     const parsed = parseDate(cliToday);
     if (!parsed) {
@@ -583,18 +723,43 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     today = parsed;
   }
 
+  // An explicit --file or --tracker names the data to report on, so a path
+  // that does not exist is an error. Only the default paths may be absent.
+  for (const flag of ['--file', '--tracker']) {
+    const path = argValue(flag);
+    if (path && !existsSync(path)) {
+      console.error(`rejection-latency: file not found: ${path}`);
+      process.exit(1);
+    }
+  }
+
   const interviewRows = parseActiveInterviews(readNormalized(ACTIVE_INTERVIEWS_PATH));
-  const trackerByCompany = parseTrackerInterviewRows(readNormalized(TRACKER_PATH));
+  const trackerMd = readNormalized(TRACKER_PATH);
+  const trackerByCompany = parseTrackerInterviewRows(trackerMd);
+  // Applications this signal cannot see. Reported, not dropped: see
+  // placeholderInterviewRows for why counting beats inventing an identity.
+  const excluded = placeholderInterviewRows(trackerMd);
 
   const result = computeRejectionLatency(interviewRows, trackerByCompany, {
     today, courtesyDays,
   });
+
+  if (excluded.length) {
+    const nums = excluded.map(r => `#${r.num}`).join(', ');
+    result.warnings.push(
+      `${excluded.length} Interview-state application${excluded.length === 1 ? '' : 's'} (${nums}) `
+      + 'excluded: the employer cell is a placeholder and no via= channel is set, so there is nothing '
+      + 'to group by. Setting via= groups them under that channel — the only remediation this check reads.',
+    );
+  }
 
   const metadata = {
     today: isoDay(today),
     courtesyDays,
     interviewRows: interviewRows.length,
     companiesChecked: result.companiesChecked,
+    // Distinguishes "nothing is overdue" from "I did not look at these".
+    placeholderApplicationsExcluded: excluded.length,
     flagged: result.flags.length,
     disclaimer: DISCLAIMER,
   };

@@ -28,19 +28,13 @@
  *   - tracker:       resolveTrackerPath() -> data/applications.md
  *   - follow-ups:    data/follow-ups.md
  *   - scan-history:  data/scan-history.tsv (-> detectReposts clusters)
- *   - status-log:    ./funnel-velocity.mjs, loaded ONLY via a dynamic
- *                     `await import(...)` in try/catch. The module ships on
- *                     main, but the optional applied-date/median helpers this
- *                     hook probes for are not part of its export surface, so
- *                     the statusLog source still reports false. The try-path is
- *                     written defensively so it degrades the same way whether
- *                     the module is absent OR present-but-shaped differently
- *                     than expected: every extraction from it is guarded by
- *                     `typeof x === 'function'`.
+ *   - status-log:    status-log.tsv next to the tracker, for the date a row
+ *                     became Applied
  *
  * Run: node company-history.mjs                    (JSON to stdout)
  *      node company-history.mjs --summary           (human-readable cards)
  *      node company-history.mjs --company "Acme"    (single-card lookup)
+ *      node company-history.mjs --input company.json (same lookup, name from a JSON file)
  *      node company-history.mjs --silence-window 21 (override default window)
  *      node company-history.mjs --include-stale     (include >365d-old facts in labels)
  *      node company-history.mjs --self-test
@@ -48,16 +42,17 @@
 
 import { readFileSync, existsSync, writeFileSync, mkdtempSync, rmSync } from 'fs';
 import { join, dirname } from 'path';
-import { fileURLToPath, pathToFileURL } from 'url';
+import { fileURLToPath } from 'url';
 import { createHash } from 'crypto';
 import { tmpdir } from 'os';
-import * as yaml from 'js-yaml';
+import { loadYaml } from './lib/yaml-document.mjs';
 
-import { parseScanHistory, detectReposts, loadAggregatorCompanies, isKeyLookup } from './detect-reposts.mjs';
-import { normalizeCompanyName } from './invite-match.mjs';
-import { normalizeCompany, resolveTrackerPath } from './tracker-utils.mjs';
+import { parseScanHistory, detectReposts, companyKey, loadAggregatorCompanies, isKeyLookup } from './detect-reposts.mjs';
+import { normalizeCompanyName, extractCjkLegalForms, hasConflictingCjkLegalForm } from './invite-match.mjs';
+import { normalizeCompany, resolveTrackerPath, companiesMatchIgnoringCorporateForm } from './tracker-utils.mjs';
 import { resolveColumns, parseTrackerRow } from './tracker-parse.mjs';
 import { localToday } from './lib/local-today.mjs';
+import { validateFlags, flagValue, hasFlag } from './lib/cli-flags.mjs';
 import {
   parseFollowups,
   parseAppliedDate,
@@ -65,10 +60,14 @@ import {
   daysBetween,
   addDays,
   normalizeStatus,
+  statusLogAppliedDates,
 } from './followup-cadence.mjs';
+import { isMainModule } from './lib/is-main-module.mjs';
+import { getCareerOpsRoot, getProfilePath } from './path-resolver.mjs';
 
 const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
-const PROFILE_FILE = process.env.CAREER_OPS_PROFILE || join(CAREER_OPS, 'config/profile.yml');
+const DATA_ROOT = getCareerOpsRoot();
+const PROFILE_FILE = getProfilePath();
 const PACKAGE_JSON = join(CAREER_OPS, 'package.json');
 
 const DEFAULT_STALE_AFTER_DAYS = 365;
@@ -77,8 +76,8 @@ const DEFAULT_SILENCE_WINDOW_DAYS = 28;
 // Statuses that count as "the company answered" — a rejection IS an answer, and
 // a hire is the strongest answer of all (omitting it once labelled a company
 // that hired you 'no-history', or 'silent-on-you' against other quiet rows).
-const RESPONDED_STATUSES = new Set(['responded', 'interview', 'offer', 'hired', 'rejected']);
-const OUTCOME_LABELS = { responded: 'Responded', interview: 'Interview', offer: 'Offer', hired: 'Hired', rejected: 'Rejected' };
+const RESPONDED_STATUSES = new Set(['responded', 'assessment', 'interview', 'offer', 'hired', 'rejected']);
+const OUTCOME_LABELS = { responded: 'Responded', assessment: 'Assessment', interview: 'Interview', offer: 'Offer', hired: 'Hired', rejected: 'Rejected' };
 
 const EXPLANATION_LINE =
   'high-volume inboxes, evergreen requisitions, re-opened searches, and your own unlogged responses ' +
@@ -98,13 +97,15 @@ const companyCollator = new Intl.Collator('en');
 const compareCompany = (a, b) => companyCollator.compare(String(a), String(b));
 
 // --- CLI args ---
-const KNOWN_FLAGS = ['--summary', '--self-test', '--company', '--silence-window', '--include-stale', '--scan-history', '--followups', '--emit-signal', '--help', '-h'];
-const VALUE_FLAGS = ['--company', '--silence-window', '--scan-history', '--followups'];
+const KNOWN_FLAGS = ['--summary', '--self-test', '--company', '--input', '--silence-window', '--include-stale', '--scan-history', '--followups', '--emit-signal', '--help', '-h'];
+const VALUE_FLAGS = ['--company', '--input', '--silence-window', '--scan-history', '--followups'];
 
 const USAGE = `Usage:
   node company-history.mjs                       # full JSON evidence cards to stdout
   node company-history.mjs --summary              # human-readable cards
   node company-history.mjs --company "Acme"       # single-card lookup
+  node company-history.mjs --input company.json   # single-card lookup, name read from {"company": "..."}; no shell
+                                                   # ever sees it, so use this for a name taken from a job posting
   node company-history.mjs --silence-window 21    # override the default silence window (days)
   node company-history.mjs --include-stale        # include facts older than 365d in label computation
   node company-history.mjs --self-test            # run the in-memory test suite
@@ -117,50 +118,53 @@ const USAGE = `Usage:
                                                    # bare --emit-signal (no --summary) exits 1 with this same explanation.
   node company-history.mjs --help                 # print this usage block and exit`;
 
+/**
+ * The company name from a `--input` JSON file, `{"company": "..."}`.
+ *
+ * A name taken from a job posting is untrusted text: typed into a shell
+ * command, even inside double quotes, `$(...)` and backticks in it still run.
+ * Reading it from a file the agent wrote with its file tool keeps the name out
+ * of every shell. The name is returned unchanged, so `--input` and `--company`
+ * select the same card for the same name.
+ *
+ * @param {string} file - Path to the JSON file.
+ * @returns {string} The company name.
+ * @throws {Error} When the file is unreadable, is not JSON, or has no
+ *   non-empty string `company`.
+ */
+export function readCompanyInput(file) {
+  let text;
+  try {
+    text = readFileSync(file, 'utf-8');
+  } catch (err) {
+    throw new Error(`cannot read --input ${file}: ${err.message}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // JSON.parse's message quotes the start of the file; keep it out of stderr.
+    throw new Error(`--input ${file} is not valid JSON`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
+    || typeof parsed.company !== 'string' || parsed.company.trim() === '') {
+    throw new Error(`--input ${file} must hold a JSON object with a non-empty string "company"`);
+  }
+  return parsed.company;
+}
+
 function parseArgs(argv) {
   const args = argv.slice(2);
 
-  if (args.includes('--help') || args.includes('-h')) {
-    console.log(USAGE);
-    process.exit(0);
-  }
+  // Unknown flags (and a missing operand) are rejected BEFORE --help is
+  // answered, so `--help --bogus` still fails. See lib/cli-flags.mjs.
+  validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: VALUE_FLAGS, requireOperand: true });
 
-  // A value flag's space-separated value must not be mistaken for an
-  // unrecognized flag just because it starts with `-` (mirrors
-  // scan-ats-full.mjs's adjacency rule).
-  const consumedValueIndices = new Set();
-  args.forEach((a, idx) => {
-    if (VALUE_FLAGS.includes(a) && args[idx + 1] !== undefined && !args[idx + 1].startsWith('--')) {
-      consumedValueIndices.add(idx + 1);
-    }
-  });
-
-  const unknownFlags = args.filter((a, idx) =>
-    a.startsWith('-') && !consumedValueIndices.has(idx) && !KNOWN_FLAGS.includes(a.split('=')[0]));
-  if (unknownFlags.length) {
-    console.error(`Error: unrecognized flag(s): ${unknownFlags.join(', ')}. Valid flags: ${KNOWN_FLAGS.join(', ')}`);
-    console.error(USAGE);
-    process.exit(1);
-  }
-
-  const valueOf = (flag) => {
-    // `--flag=value` form first: `args.indexOf(flag)` is -1 for it, so the
-    // space-separated lookup below would silently drop the value otherwise.
-    const eq = args.find(a => a.startsWith(`${flag}=`));
-    if (eq) return eq.slice(flag.length + 1);
-    const idx = args.indexOf(flag);
-    if (idx === -1) return undefined;
-    return args[idx + 1];
-  };
-
-  // A value-taking flag must actually receive a non-empty value: without this
-  // guard `--company --summary` would consume `--summary` as the company name,
-  // and `--company ""` / `--company=` would filter to a company that does not
-  // exist. Reject the missing, the next-is-a-flag, and the empty-string cases in
-  // both the space-separated (`--company ""`) and equals (`--company=`) forms.
+  // A present-but-empty operand (`--company ""`, `--company=`) would filter to
+  // a company that does not exist; the shared guard only covers a missing one.
   for (let idx = 0; idx < args.length; idx += 1) {
     const flag = args[idx];
-    if (VALUE_FLAGS.includes(flag) && (args[idx + 1] === undefined || args[idx + 1] === '' || args[idx + 1].startsWith('--'))) {
+    if (VALUE_FLAGS.includes(flag) && args[idx + 1] === '') {
       console.error(`Error: ${flag} expects a value.`);
       console.error(USAGE);
       process.exit(1);
@@ -175,30 +179,30 @@ function parseArgs(argv) {
   // --silence-window must be a positive integer, validated before anything
   // runs: a NaN silently falling back to the default hides the user's typo,
   // and a zero/negative window would label every application silent.
-  const silenceWindowArg = valueOf('--silence-window');
-  if (silenceWindowArg !== undefined && !/^[1-9]\d*$/.test(silenceWindowArg)) {
-    console.error(`Error: --silence-window expects a positive integer number of days, got "${silenceWindowArg}"`);
-    console.error(USAGE);
-    process.exit(1);
-  }
-
-  // --emit-signal is a bare boolean flag, not a value flag: the unknown-flag
-  // check above strips a `--flag=value` suffix before matching against
-  // KNOWN_FLAGS, so `--emit-signal=true` passes that check silently. But the
-  // boolean read below is an exact-token `args.includes('--emit-signal')`,
-  // which is false for `--emit-signal=true` — so the flag would be accepted
-  // as "known" yet never actually turn signal emission on. Reject any `=`
-  // form explicitly so a typo fails loudly instead of silently emitting
-  // nothing.
-  const emitSignalValue = args.find(a => a.startsWith('--emit-signal='));
-  if (emitSignalValue) {
-    console.error('Error: --emit-signal does not accept a value.');
+  const silenceWindowArg = flagValue(args, '--silence-window');
+  if (silenceWindowArg !== undefined
+    && (!/^[1-9]\d*$/.test(silenceWindowArg) || !Number.isSafeInteger(Number(silenceWindowArg)))) {
+    console.error(`Error: --silence-window expects a positive whole number of days no larger than ${Number.MAX_SAFE_INTEGER}, got "${silenceWindowArg}"`);
     console.error(USAGE);
     process.exit(1);
   }
 
   const summaryMode = args.includes('--summary');
-  const company = valueOf('--company');
+  const inputFile = flagValue(args, '--input');
+  if (inputFile !== undefined && hasFlag(args, '--company')) {
+    console.error('Error: --input and --company both name the company; pass one.');
+    console.error(USAGE);
+    process.exit(1);
+  }
+  let company = flagValue(args, '--company');
+  if (inputFile !== undefined) {
+    try {
+      company = readCompanyInput(inputFile);
+    } catch (err) {
+      console.error(`company-history: ${err.message}`);
+      process.exit(1);
+    }
+  }
   const emitSignal = args.includes('--emit-signal');
 
   // --emit-signal REQUIRES --summary (and is incompatible with --company).
@@ -212,7 +216,7 @@ function parseArgs(argv) {
   // so `--company --summary --emit-signal` would otherwise still print a bare
   // JSON object followed by JSON Lines; reject that combination too.
   if (emitSignal && (!summaryMode || company)) {
-    console.error('Error: --emit-signal requires --summary and cannot be combined with --company (default and --company mode already print a single JSON document; appending JSON Lines after it would break JSON parsing of stdout). Use: node company-history.mjs --summary --emit-signal');
+    console.error('Error: --emit-signal requires --summary and cannot be combined with --company or --input (default and --company mode already print a single JSON document; appending JSON Lines after it would break JSON parsing of stdout). Use: node company-history.mjs --summary --emit-signal');
     console.error(USAGE);
     process.exit(1);
   }
@@ -223,8 +227,8 @@ function parseArgs(argv) {
     company,
     silenceWindowArg,
     includeStale: args.includes('--include-stale'),
-    scanHistoryOverride: valueOf('--scan-history'),
-    followupsOverride: valueOf('--followups'),
+    scanHistoryOverride: flagValue(args, '--scan-history'),
+    followupsOverride: flagValue(args, '--followups'),
     emitSignal,
   };
 }
@@ -239,7 +243,7 @@ export function resolveDefaultSilenceWindow(rootDir = CAREER_OPS) {
   try {
     const path = join(rootDir, 'templates/benchmarks.yml');
     if (!existsSync(path)) return DEFAULT_SILENCE_WINDOW_DAYS;
-    const doc = yaml.load(readFileSync(path, 'utf-8'));
+    const doc = loadYaml(readFileSync(path, 'utf-8'));
     const range = doc?.days_first_response?.range_days;
     const upper = Array.isArray(range) ? range[1] : undefined;
     if (typeof upper === 'number' && Number.isFinite(upper) && upper > 0) return upper * 2;
@@ -267,7 +271,7 @@ function resolveNow(now) {
 
 // --- Source loaders (each returns {rows|clusters, loaded}; missing file -> empty + loaded:false) ---
 
-export function loadTrackerRows(rootDir = CAREER_OPS) {
+export function loadTrackerRows(rootDir = DATA_ROOT) {
   const path = resolveTrackerPath(rootDir);
   if (!existsSync(path)) return { rows: [], loaded: false };
   const content = readFileSync(path, 'utf-8');
@@ -281,17 +285,53 @@ export function loadTrackerRows(rootDir = CAREER_OPS) {
   return { rows, loaded: true };
 }
 
-export function loadFollowupRows(rootDir = CAREER_OPS, overridePath) {
+export function loadFollowupRows(rootDir = DATA_ROOT, overridePath) {
   const path = overridePath || join(rootDir, 'data/follow-ups.md');
   if (!existsSync(path)) return { rows: [], loaded: false };
   return { rows: parseFollowups(readFileSync(path, 'utf-8')), loaded: true };
+}
+
+function rowsFromCompanyKeysTouchingCard(rows, companyName) {
+  const cardKey = normalizeCompany(String(companyName || ''));
+  if (!cardKey) return rows;
+  // The card key below keeps characters like 株 that companyKey strips, so an
+  // abbreviated row (アカネ（株）) fails both textual matches against a bare
+  // card name while unscoped detection groups them together. Accept the row
+  // when the stripped keys agree and the explicit forms do not conflict —
+  // a missing form on either side is compatible, KK vs GK is not.
+  const cardStrippedKey = companyKey({ company: String(companyName || '') });
+  const groups = new Map();
+  for (const row of rows) {
+    // companyKey strips CJK legal forms, so keep the explicit form in the
+    // grouping: a KK's card must not inherit a GK's rows (or its clusters).
+    const key = `${companyKey(row)}\u0000${extractCjkLegalForms(row.company) || ''}`;
+    const group = groups.get(key);
+    if (group) group.push(row);
+    else groups.set(key, [row]);
+  }
+  const kept = [];
+  for (const group of groups.values()) {
+    let onCard = false;
+    for (const row of group) {
+      // The same variants getCompanyCard() accepts, or the card it falls back
+      // to would lose its clusters.
+      if (normalizeCompany(row.company) === cardKey
+        || companiesMatchIgnoringCorporateForm(row.company, companyName)
+        || (cardStrippedKey && companyKey(row) === cardStrippedKey && !hasConflictingCjkLegalForm(row.company, companyName))) {
+        onCard = true;
+        break;
+      }
+    }
+    if (onCard) kept.push(...group);
+  }
+  return kept;
 }
 
 // Returns the clusters plus the aggregator key Set, because the card needs both:
 // the clusters to report, and the Set to explain why a given company has none.
 // Without the Set an aggregator would render as `none-detected`, which claims a
 // negative result from a check that never ran.
-export function loadRepostClusters(rootDir = CAREER_OPS, overridePath, portalsPath) {
+export function loadRepostClusters(rootDir = DATA_ROOT, overridePath, portalsPath, companyName) {
   const path = overridePath || join(rootDir, 'data/scan-history.tsv');
   // Same override scan.mjs and detect-reposts.mjs honour, so a sandboxed run
   // points all three at one config instead of silently reading the real one.
@@ -300,63 +340,15 @@ export function loadRepostClusters(rootDir = CAREER_OPS, overridePath, portalsPa
   );
   if (!existsSync(path)) return { clusters: [], aggregators, loaded: false };
   const rows = parseScanHistory(readFileSync(path, 'utf-8'));
-  return { clusters: detectReposts(rows, undefined, undefined, aggregators), aggregators, loaded: true };
+  const scoped = companyName ? rowsFromCompanyKeysTouchingCard(rows, companyName) : rows;
+  return { clusters: detectReposts(scoped, undefined, undefined, aggregators), aggregators, loaded: true };
 }
 
-// Dynamic-only dependency: funnel-velocity.mjs ships on main, but the
-// applied-date/median helpers probed below are not part of its export surface.
-// Loaded exclusively through a try/catch'd dynamic import so a missing (or
-// differently-shaped) module never crashes this script. Every extraction
-// below is guarded with typeof checks for the same reason — the module may be
-// absent in a bare install, or present but without these optional helpers.
-export async function loadStatusLogSource() {
-  let mod = null;
-  try {
-    mod = await import('./funnel-velocity.mjs');
-  } catch {
-    return { loaded: false, appliedDateByNum: new Map(), medianResponseDays: null };
-  }
-  if (!mod || typeof mod !== 'object') {
-    return { loaded: false, appliedDateByNum: new Map(), medianResponseDays: null };
-  }
-
-  // `loaded` reports whether this source can actually PRODUCE data, not merely
-  // whether the import resolved. The merged funnel-velocity.mjs exports neither
-  // optional helper, so when no usable helper is present the source is inert and
-  // must report absent — otherwise callers treat empty enrichment as loaded.
-  const hasAppliedHelper = typeof mod.getAppliedDateObservations === 'function';
-  const hasMedianHelper = typeof mod.computeMedianResponseDays === 'function';
-  if (!hasAppliedHelper && !hasMedianHelper) {
-    return { loaded: false, appliedDateByNum: new Map(), medianResponseDays: null };
-  }
-
-  const appliedDateByNum = new Map();
-  try {
-    if (hasAppliedHelper) {
-      const observations = mod.getAppliedDateObservations();
-      if (Array.isArray(observations)) {
-        for (const obs of observations) {
-          if (obs && Number.isFinite(obs.num) && obs.appliedDate) {
-            appliedDateByNum.set(obs.num, obs.appliedDate);
-          }
-        }
-      }
-    }
-  } catch {
-    // Defensive: an unexpected shape must not crash aggregation.
-  }
-
-  let medianResponseDays = null;
-  try {
-    if (hasMedianHelper) {
-      const value = mod.computeMedianResponseDays();
-      if (typeof value === 'number' && Number.isFinite(value)) medianResponseDays = value;
-    }
-  } catch {
-    // Defensive: an unexpected shape must not crash aggregation.
-  }
-
-  return { loaded: true, appliedDateByNum, medianResponseDays };
+// The day each row became Applied, from the ledger next to the tracker.
+export function loadStatusLogSource(rootDir = DATA_ROOT) {
+  const path = join(dirname(resolveTrackerPath(rootDir)), 'status-log.tsv');
+  if (!existsSync(path)) return { loaded: false, appliedDateByNum: new Map() };
+  return { loaded: true, appliedDateByNum: statusLogAppliedDates(readFileSync(path, 'utf-8')) };
 }
 
 // --- Follow-up counts joined by appNum ---
@@ -369,16 +361,16 @@ export function buildFollowupCountsByAppNum(followupRows) {
   return counts;
 }
 
-// --- Applied-date resolution (priority: status-log -> notes -> tracker date column) ---
+// --- Applied-date resolution (priority: notes -> status-log -> tracker date column) ---
+//
+// Notes rank above the ledger, as in followup-cadence.mjs: a transition logged
+// without --on carries the day it was logged, not the day it was sent.
 export function resolveAppliedDate(row, statusLogAppliedByNum) {
-  const fromLog = statusLogAppliedByNum instanceof Map ? statusLogAppliedByNum.get(row.num) : undefined;
-  // Only let a status-log date take precedence when it actually parses —
-  // otherwise one malformed optional observation would erase valid
-  // notes/tracker evidence (computeResponsiveness skips unparsable dates).
-  if (fromLog && parseDate(fromLog)) return { dateStr: fromLog, dateBasis: 'status-log' };
-
-  const fromNotes = parseAppliedDate(row.notes);
+  const fromNotes = parseAppliedDate(row.notes, { requireValidCalendarDate: true });
   if (fromNotes) return { dateStr: fromNotes, dateBasis: 'notes' };
+
+  const fromLog = statusLogAppliedByNum instanceof Map ? statusLogAppliedByNum.get(row.num) : undefined;
+  if (fromLog && parseDate(fromLog)) return { dateStr: fromLog, dateBasis: 'status-log' };
 
   return { dateStr: row.date, dateBasis: 'evaluation-date' };
 }
@@ -563,11 +555,13 @@ export function buildCompanyCards(sources, opts = {}) {
   // function that built the lookup (see isAggregatorCompany).
   const aggregatorNameByCardKey = new Map();
   if (sources.aggregators instanceof Map) {
-    for (const rawName of sources.aggregators.values()) {
-      const cardKey = normalizeCompany(String(rawName || ''));
-      if (!cardKey) continue;
-      aggregatorNameByCardKey.set(cardKey, rawName);
-      keys.add(cardKey);
+    for (const value of sources.aggregators.values()) {
+      for (const rawName of Array.isArray(value) ? value : [value]) {
+        const cardKey = normalizeCompany(String(rawName || ''));
+        if (!cardKey) continue;
+        aggregatorNameByCardKey.set(cardKey, rawName);
+        keys.add(cardKey);
+      }
     }
   }
 
@@ -640,7 +634,18 @@ export function isAggregatorCompany(companyName, aggregators) {
   if (!isKeyLookup(aggregators) || aggregators.size === 0) return false;
   const raw = String(companyName || '').trim();
   if (!raw) return false;
-  return aggregators.has(normalizeCompanyName(raw) || raw.toLowerCase());
+  const key = normalizeCompanyName(raw) || raw.toLowerCase();
+  if (!aggregators.has(key)) return false;
+  // The key alone merges a KK with a GK (normalizeCompanyName strips the CJK
+  // legal form). When the lookup carries the flagged name as written — the Map
+  // loadAggregatorCompanies returns — an explicit-form conflict on both sides
+  // names two different legal entities, and the flag for one is not the other's.
+  const listed = aggregators instanceof Map ? aggregators.get(key) : undefined;
+  const names = Array.isArray(listed) ? listed : (typeof listed === 'string' ? [listed] : []);
+  // Every flagged name under the key counts: a company flagged in its own
+  // right is covered even when another entity shares the stripped key.
+  if (names.length > 0 && !names.some((n) => !hasConflictingCjkLegalForm(raw, n))) return false;
+  return true;
 }
 
 // --- Single-company lookup ---
@@ -648,6 +653,12 @@ export function getCompanyCard(result, companyName, aggregators) {
   const key = normalizeCompany(String(companyName || ''));
   const found = result.companies.find(c => c.key === key);
   if (found) return found;
+  // Exact first, then the corporate-form variant, the order set-status and
+  // outcome resolve a company in: `--company Acme` finds the row stored as
+  // "Acme Inc.". Only a single variant is taken; two ("Acme Inc." and
+  // "Acme GmbH") are not one employer this lookup can choose between.
+  const variants = result.companies.filter(c => companiesMatchIgnoringCorporateForm(c.company, companyName));
+  if (variants.length === 1) return variants[0];
 
   // An aggregator the user never applied to has no tracker rows and no
   // clusters, so it lands here. It must still not claim `none-detected` — the
@@ -688,11 +699,10 @@ export function getCompanyCard(result, companyName, aggregators) {
 // established here per artemtrofymenko's PR #2788 review). Originally set to
 // 'no-response-friction' (the signal name); renamed to 'company-history' per
 // a follow-up (weak-preference, non-blocking) suggestion from the same
-// reviewer: the existing precedent is interview-redflag.mjs, which emits 4
-// different signal types under the RFC's enum but always tags
-// `sourceDetector: 'interview-redflag'` — the TOOL name, not any one signal
-// name. sourceDetector identifies the producing script, not the specific
-// signal type it happened to emit. This also future-proofs the value:
+// reviewer: the RFC thread's own 'interview-redflag' value names the
+// detector (modes/interview-redflag.md, which covers 4 different signal
+// types), not any one signal. sourceDetector identifies the producing
+// detector, not the specific signal type it happened to emit. This also future-proofs the value:
 // company-history.mjs already computes two independent axes
 // (responsiveness and postingChurn); only responsiveness feeds a signal
 // today (no-response-friction), but if postingChurn ever feeds a second
@@ -778,7 +788,7 @@ export function resolveRegion(profilePath = PROFILE_FILE) {
   if (!profilePath || !existsSync(profilePath)) return null;
   let raw;
   try {
-    raw = yaml.load(readFileSync(profilePath, 'utf-8')) || {};
+    raw = loadYaml(readFileSync(profilePath, 'utf-8')) || {};
   } catch {
     return null;
   }
@@ -1209,22 +1219,13 @@ async function runSelfTest() {
     check(result.companies[0].postingChurn.label === 'no-scan-data', 'churn axis reports no-scan-data when scan-history is absent');
   }
 
-  // --- funnel-velocity loader is honestly inert against the merged module ---
+  // --- status-log source: absent file degrades, and the median stays null ---
   {
-    // The merged funnel-velocity.mjs imports fine but exports neither optional
-    // helper (getAppliedDateObservations / computeMedianResponseDays), so the
-    // loader must report the statusLog source ABSENT — no applied-date
-    // observations, null median — rather than claiming loaded just because the
-    // import resolved. Assert the ACTUAL loader result against the real module.
-    const statusLog = await loadStatusLogSource();
-    check(statusLog.loaded === false, 'loadStatusLogSource reports statusLog absent when the merged module exports no usable helper');
-    check(statusLog.appliedDateByNum instanceof Map && statusLog.appliedDateByNum.size === 0, 'loadStatusLogSource yields an empty appliedDateByNum against the merged module');
-    check(statusLog.medianResponseDays === null, 'loadStatusLogSource yields null medianResponseDays against the merged module');
+    const statusLog = loadStatusLogSource(join(tmpdir(), 'company-history-no-such-root'));
+    check(statusLog.loaded === false && statusLog.appliedDateByNum.size === 0, 'loadStatusLogSource against a nonexistent root degrades gracefully');
 
-    // Downstream contract: computeResponsiveness surfaces a null median when the
-    // loader supplied none.
     const result = computeResponsiveness([row(80, 'NoStatusLogCo', 'Applied', '2026-05-01')], new Map(), { now: NOW, silenceWindowDays: 28 });
-    check(result.medianResponseDays === null, 'medianResponseDays is null when not supplied (statusLog absent)');
+    check(result.medianResponseDays === null, 'medianResponseDays is null when not supplied');
   }
 
   // --- --company lookup: known company returns card; unknown returns no-history shape ---
@@ -1737,7 +1738,7 @@ async function runSelfTest() {
 }
 
 // --- Run (CLI only; guarded so the module is safely importable for tests) ---
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   const { summaryMode, selfTestMode, company, silenceWindowArg, includeStale, scanHistoryOverride, followupsOverride, emitSignal } =
     parseArgs(process.argv);
 
@@ -1747,11 +1748,27 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.exit(1);
     });
   } else {
+    // An explicit --scan-history or --followups names the data to report on, so
+    // a path that does not exist is an error, not "no history": the card would
+    // otherwise read no-history / no-scan-data for a file that was never read.
+    // Only the default paths may be absent. Same rule as rejection-latency
+    // (#7840) and process-quality (#7781).
+    for (const [flag, value] of [['--scan-history', scanHistoryOverride], ['--followups', followupsOverride]]) {
+      if (value && !existsSync(value)) {
+        console.error(`company-history: ${flag} not found: ${value}`);
+        process.exit(1);
+      }
+    }
     const run = async () => {
-      const tracker = loadTrackerRows(CAREER_OPS);
-      const followups = loadFollowupRows(CAREER_OPS, followupsOverride);
-      const scanHistory = loadRepostClusters(CAREER_OPS, scanHistoryOverride);
-      const statusLog = await loadStatusLogSource();
+      // DATA_ROOT, not CAREER_OPS: these three read data/applications.md,
+      // data/follow-ups.md and data/scan-history.tsv, which are USER layer and
+      // move with CAREER_OPS_ROOT / CAREER_OPS_DATA_DIR / .career-ops-data.
+      // resolveDefaultSilenceWindow() below stays on CAREER_OPS on purpose —
+      // templates/benchmarks.yml is SYSTEM layer and ships with the code.
+      const tracker = loadTrackerRows(DATA_ROOT);
+      const followups = loadFollowupRows(DATA_ROOT, followupsOverride);
+      const scanHistory = loadRepostClusters(DATA_ROOT, scanHistoryOverride, undefined, company);
+      const statusLog = loadStatusLogSource(DATA_ROOT);
 
       // parseArgs already validated the flag as a positive integer.
       const silenceWindowDays = silenceWindowArg !== undefined
@@ -1771,13 +1788,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
             statusLog: statusLog.loaded,
           },
           statusLogAppliedByNum: statusLog.appliedDateByNum,
-          medianResponseDays: statusLog.medianResponseDays,
         },
         { silenceWindowDays, includeStale },
       );
 
       if (company) {
-        console.log(JSON.stringify(getCompanyCard(result, company), null, 2));
+        console.log(JSON.stringify({ ...getCompanyCard(result, company), metadata: { sources: result.metadata.sources } }, null, 2));
       } else if (summaryMode) {
         console.log(renderSummary(result));
       } else {

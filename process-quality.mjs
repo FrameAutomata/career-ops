@@ -30,18 +30,15 @@
  *      node process-quality.mjs --file path/to/active-interviews.md  (override the data path; test isolation)
  *      node process-quality.mjs --self-test
  *
- * Issue #1466 — github.com/santifer/career-ops
+ * Issue #1466 — github.com/career-ops-hq/career-ops
  */
 
-import { readFileSync, existsSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath, pathToFileURL } from 'url';
+import { readFileSync, statSync } from 'fs';
+import { join } from 'path';
+import { getCareerOpsRoot } from './path-resolver.mjs';
 import { flagValue, validateFlags, safeIntFlag } from './lib/cli-flags.mjs';
-
-const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
-const DEFAULT_ACTIVE_INTERVIEWS_PATH = existsSync(join(CAREER_OPS, 'data/active-interviews.md'))
-  ? join(CAREER_OPS, 'data/active-interviews.md')
-  : join(CAREER_OPS, 'active-interviews.md');
+import { isMainModule } from './lib/is-main-module.mjs';
+import { isPlaceholderCompany } from './lib/placeholder-cell.mjs';
 
 const FRICTION_TAG = /\[process-friction(?::\s*([^\]]+))?\]/i;
 
@@ -54,9 +51,6 @@ const selfTestMode = args.includes('--self-test');
 // controlled temp path instead of depending on whatever data/active-interviews.md
 // happens to exist (or not) in the caller's real workspace.
 const fileFlagValue = flagValue(args, '--file');
-const ACTIVE_INTERVIEWS_PATH = fileFlagValue !== undefined
-  ? fileFlagValue
-  : DEFAULT_ACTIVE_INTERVIEWS_PATH;
 // safeIntFlag, not parseInt: this file had NO shape check, so unlike
 // detect-reposts it did not even fall back — `--min-threshold
 // 999999999999999999999` was ACCEPTED and reported as `"minThreshold": 1e+21`,
@@ -73,7 +67,7 @@ const MIN_THRESHOLD = Number.isFinite(rawMinThreshold) && rawMinThreshold >= 0 ?
 // aggregateProcessQuality — the header wording comes from a candidate-edited
 // markdown file, so "Notes" vs "notes" vs " Notes " must all resolve the
 // same way. Centralized here so both call sites can never drift apart.
-function findColumn(row, name) {
+export function findColumn(row, name) {
   const key = Object.keys(row || {}).find(k => k.trim().toLowerCase() === name);
   return key ? String(row[key] ?? '') : '';
 }
@@ -153,11 +147,9 @@ export function extractFriction(row) {
   return { hasFriction: true, reason: (match[1] || '').trim() };
 }
 
-// A cell carrying no letter and no digit is a PLACEHOLDER, not a value: `?` for
-// an undisclosed employer (#1596), and the tracker's `—`/`-` no-data sentinels.
-function isPlaceholder(value) {
-  return !/[\p{L}\p{N}]/u.test(value);
-}
+// Local alias so the call sites below read unchanged; the definition moved to
+// lib/placeholder-cell.mjs, which was one of two identical copies.
+const isPlaceholder = isPlaceholderCompany;
 
 // --- Core aggregation ---
 //
@@ -235,9 +227,29 @@ export function aggregateProcessQuality(rows, minThreshold = 1) {
   return results;
 }
 
-function loadActiveInterviews(path = ACTIVE_INTERVIEWS_PATH) {
-  if (!existsSync(path)) return [];
-  return parseActiveInterviews(readFileSync(path, 'utf-8'));
+function readActiveInterviews(path, allowMissing) {
+  let content;
+  try {
+    if (!statSync(path).isFile()) throw new Error('expected a regular file');
+    content = readFileSync(path, 'utf-8');
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+      if (allowMissing) return null;
+      throw new Error(`file not found: ${path}`, { cause: error });
+    }
+    throw new Error(`cannot read ${path}: ${error.message}`, { cause: error });
+  }
+  return parseActiveInterviews(content);
+}
+
+function loadActiveInterviews(filePath) {
+  if (filePath !== undefined) return readActiveInterviews(filePath, false);
+
+  const root = getCareerOpsRoot();
+  // Only a missing preferred file falls back to the older root-level layout.
+  return readActiveInterviews(join(root, 'data', 'active-interviews.md'), true)
+    ?? readActiveInterviews(join(root, 'active-interviews.md'), true)
+    ?? [];
 }
 
 // --- Summary mode ---
@@ -358,7 +370,7 @@ const USAGE = `Usage:
   node process-quality.mjs --self-test            # run the built-in fixtures
   node process-quality.mjs --help                 # show this message`;
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   // Inside the main-module guard, not at import time: rejection-latency.mjs
   // imports parseActiveInterviews from here, so a top-level check would judge
   // the IMPORTER's argv and reject its flags as unrecognized (#2919).
@@ -376,7 +388,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     runSelfTest();
   }
 
-  const rows = loadActiveInterviews();
+  // An explicit --file names the data to report on, so a path that does not
+  // exist is an error. Only the default path may be absent (no interviews yet).
+  let rows;
+  try {
+    rows = loadActiveInterviews(fileFlagValue);
+  } catch (error) {
+    console.error(`process-quality: ${error.message}`);
+    process.exit(1);
+  }
+
   const signals = aggregateProcessQuality(rows, MIN_THRESHOLD);
 
   if (summaryMode) {

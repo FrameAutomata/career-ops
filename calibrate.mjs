@@ -18,25 +18,42 @@
  *   node calibrate.mjs --self-test
  *
  * Honesty rules, in order of importance:
- *   - An application still in flight (Applied/Responded with no recorded
- *     outcome) is NOT a data point. Counting it as a failure would punish
+ *   - An application still in flight (Applied/Responded/Assessment with no
+ *     recorded outcome) is NOT a data point. Counting it as a failure would punish
  *     recent applications; counting it as a success would flatter everything.
  *     It is excluded from every rate and reported separately as in-flight.
  *   - No percentage is printed on a band below the sample floor. "2 of 3
  *     got interviews" is an anecdote wearing a rate's clothes.
- *   - The outcome journal (data/outcomes/) outranks the tracker status: the
- *     journal records what actually happened (outcome.mjs), the status is a
- *     workflow position. Where both exist, the journal wins.
+ *   - Evidence precedence: the outcome journal (data/outcomes/) wins, then the
+ *     transition ledger (data/status-log.tsv), then the tracker status. The
+ *     journal records what actually happened (outcome.mjs); the ledger records
+ *     the stages a row passed through (set-status.mjs), so a declined offer now
+ *     sitting in Discarded still counts as an offer; the current status is only
+ *     a workflow snapshot and loses that history.
  */
 
 import { readFileSync, readdirSync, existsSync } from 'fs';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
 import { dirname } from 'path';
-import { parseTrackerRow, resolveColumns, isSeparatorRow, isHeaderRow } from './tracker-parse.mjs';
-import { resolveTrackerPath, resolveWorkspaceRoot } from './tracker-utils.mjs';
+import { parseTrackerRow, resolveColumns, isSeparatorRow, isHeaderRow, parseScore } from './tracker-parse.mjs';
+import { resolveTrackerPath, resolveWorkspaceRoot, loadCanonicalStates } from './tracker-utils.mjs';
+import { getCareerOpsRoot } from './path-resolver.mjs';
+import { canonicalOutcome } from './lib/outcome-types.mjs';
+import { outcomeDirsFor } from './lib/outcome-dir.mjs';
+import { statusLogPath } from './lib/status-hooks.mjs';
+import { parseStatusLog, replayObservations } from './funnel-velocity.mjs';
+import { LEDGER_SOURCE as CLOSE_STALE_SOURCE } from './close-stale.mjs';
 
-const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
+const CODE_ROOT = dirname(fileURLToPath(import.meta.url));
+const STATES_FILE = join(CODE_ROOT, 'templates/states.yml');
+
+// The USER's data root, not this file's directory. It was __dirname under the
+// name CAREER_OPS, so resolveTrackerPath() looked inside the checkout and a user
+// with CAREER_OPS_ROOT (or a .career-ops-data marker) got "No tracker found ...
+// nothing to calibrate yet" — which reads as "you have no outcome data",
+// exactly the thing this advisory is meant to answer.
+const DATA_ROOT = getCareerOpsRoot();
 
 // --- Outcome semantics ---------------------------------------------------
 //
@@ -45,7 +62,11 @@ const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
 // scoring picked a matchable role), and an offer is tier 2. `rejected` and
 // `no_response` are terminal negatives. `interview_only` means the process
 // ended after interviews with no offer — it still reached tier 1.
-const JOURNAL_OUTCOMES = {
+// Keyed by CANONICAL type only. outcome.mjs accepts fourteen spellings and
+// writes whichever one was typed straight into the journal, so every read goes
+// through canonicalOutcome() first — a private list of the seven canonical
+// names silently ignored the other seven (see lib/outcome-types.mjs).
+export const JOURNAL_OUTCOMES = {
   hired: { reachedInterview: true, reachedOffer: true, terminal: true },
   offer_received: { reachedInterview: true, reachedOffer: true, terminal: true },
   offer_declined: { reachedInterview: true, reachedOffer: true, terminal: true },
@@ -57,8 +78,8 @@ const JOURNAL_OUTCOMES = {
 
 // Tracker statuses that resolve an application even without a journal.
 // `interview`/`offer`/`hired` prove tier reach; `rejected` is terminal
-// negative. Everything else (applied, responded, evaluated…) is in-flight
-// or pre-application and carries no outcome evidence.
+// negative. Everything else (applied, responded, assessment, evaluated…) is
+// in-flight or pre-application and carries no outcome evidence.
 const TRACKER_TERMINAL = {
   hired: { reachedInterview: true, reachedOffer: true },
   offer: { reachedInterview: true, reachedOffer: true },
@@ -84,15 +105,25 @@ const BANDS = [
  * @returns {{ latestType: string|null, feedback: string[] }}
  */
 export function parseOutcomeJournal(text) {
-  const entries = String(text ?? '').split(/^## Entry: /m).slice(1);
+  // A journal saved with CRLF endings (a Windows editor) keeps its blockquote
+  // lines intact only after the endings are normalized: `.` stops at the CR.
+  const entries = String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split(/^## Entry: /m).slice(1);
   let latestType = null;
   const feedback = [];
   for (const entry of entries) {
     const typeMatch = entry.match(/^- \*\*Outcome Type\*\*: *(\S+)/m);
-    if (typeMatch && JOURNAL_OUTCOMES[typeMatch[1]]) latestType = typeMatch[1];
+    // Assigned UNCONDITIONALLY when the field is present, including when it
+    // resolves to null. The last entry is the truth, so a final entry this
+    // vocabulary cannot read must not leave the previous one standing —
+    // `interview_progress` then `withdrawn_by_employer` is not an application
+    // still progressing through interviews. Clearing it falls through to the
+    // tracker status, which is the honest answer for an outcome we cannot read;
+    // keeping the earlier one is the happiest-historical-moment behaviour this
+    // function's contract forbids.
+    if (typeMatch) latestType = canonicalOutcome(typeMatch[1]);
     // Feedback is a blockquote under "Verbatim Feedback"; "None recorded" is
     // the explicit empty marker outcome.mjs writes, not user content.
-    const fbMatch = entry.match(/- \*\*Verbatim Feedback\*\*:\n((?:> .*\n?)+)/);
+    const fbMatch = entry.match(/- \*\*Verbatim Feedback\*\*:[ \t]*\n((?:> .*\n?)+)/);
     if (fbMatch) {
       const fb = fbMatch[1].split('\n').map((l) => l.replace(/^> ?/, '').trim()).filter(Boolean).join(' ');
       if (fb && fb !== 'None recorded') feedback.push(fb);
@@ -107,10 +138,12 @@ export function parseOutcomeJournal(text) {
  *
  * @param {Array<{num:number, company:string, score:number|null, status:string}>} rows
  * @param {Map<number, {latestType:string|null, feedback:string[]}>} journals
- * @param {{minBandN?: number}} [opts]
+ * @param {{minBandN?: number, reached?: Map<number, {reachedInterview:boolean, reachedOffer:boolean}>, closedNoResponse?: Map<number, string>}} [opts]
  */
 export function computeCalibration(rows, journals, opts = {}) {
   const minBandN = opts.minBandN ?? 5;
+  const reached = opts.reached ?? new Map();
+  const closedNoResponse = opts.closedNoResponse ?? new Map();
 
   const resolved = [];
   const inFlight = [];
@@ -123,13 +156,24 @@ export function computeCalibration(rows, journals, opts = {}) {
       for (const fb of journal.feedback) allFeedback.push({ num: row.num, company: row.company, feedback: fb });
     }
     let verdict = null;
+    const led = reached.get(row.num);
     if (journal?.latestType) {
       verdict = { source: 'journal', type: journal.latestType, ...JOURNAL_OUTCOMES[journal.latestType] };
+    } else if (led && (led.reachedInterview || led.reachedOffer)) {
+      // Ledger evidence: the row passed through interview/offer per its
+      // transition history, so it resolves at that tier even though its current
+      // status is now terminal (a declined offer reads as Discarded, an
+      // interview that ended in rejection reads as Rejected). Offer implies
+      // interview, so reachedInterview is always true on this branch.
+      verdict = { source: 'ledger', type: led.reachedOffer ? 'offer' : 'interview', reachedInterview: true, reachedOffer: !!led.reachedOffer };
     } else {
       const s = String(row.status || '').replace(/\*\*/g, '').trim().toLowerCase().replace(/\s+\d{4}-\d{2}-\d{2}.*$/, '');
-      if (TRACKER_TERMINAL[s]) verdict = { source: 'tracker', type: s, ...TRACKER_TERMINAL[s] };
-      else if (['applied', 'responded'].includes(s)) { inFlight.push(row.num); continue; }
-      else continue; // evaluated / discarded / skip: never applied — outside calibration's population
+      if (closedNoResponse.get(row.num) === s) verdict = { source: 'ledger', type: 'no_response', ...JOURNAL_OUTCOMES.no_response };
+      else if (TRACKER_TERMINAL[s]) verdict = { source: 'tracker', type: s, ...TRACKER_TERMINAL[s] };
+      // Assessment (#4317) sits between Applied and Interview, so a row there is
+      // in flight like the two before it, not outside the population.
+      else if (['applied', 'responded', 'assessment'].includes(s)) { inFlight.push(row.num); continue; }
+      else continue; // evaluated / discarded / skip with no stage history — outside calibration's population
     }
     if (!Number.isFinite(row.score) || row.score <= 0) { unscored.push(row.num); continue; }
     resolved.push({ num: row.num, score: row.score, ...verdict });
@@ -186,20 +230,28 @@ export function computeCalibration(rows, journals, opts = {}) {
 
 // --- Filesystem assembly --------------------------------------------------
 
-function loadTrackerRows(appsFile) {
+export function loadTrackerRows(appsFile) {
   const lines = readFileSync(appsFile, 'utf-8').split(/\r?\n/);
-  const headerLine = lines.find((l) => isHeaderRow(l));
-  const colmap = headerLine ? resolveColumns(headerLine) : undefined;
+  // resolveColumns() takes the LINE ARRAY and locates the header itself.
+  // Passing it a single header string made detectColumns() iterate that
+  // string character by character, find no header, and fall back to
+  // LEGACY_COLMAP — the 9-column order with no Via column. On a tracker that
+  // HAS Via (#1596), where the column sits between Company and Role, every
+  // field from `role` onward then reads one column to the left: `status`
+  // reads the score cell ("4.5/5"), no status matches, and every row silently
+  // drops out of the population. The report renders 0 resolved / 0 in-flight
+  // and a false "insufficient data" verdict on a tracker full of outcomes.
+  const colmap = resolveColumns(lines);
   const rows = [];
   for (const line of lines) {
     if (!line.trim().startsWith('|') || isHeaderRow(line) || isSeparatorRow(line)) continue;
     const row = parseTrackerRow(line, colmap);
     if (!row || !Number.isFinite(row.num)) continue;
-    // parseFloat reads "4.4" and the "4.4/5" cell form identically (it stops
-    // at the slash); a blank or textual score cell becomes null, not 0 — a
-    // zero would silently land the row in the lowest band.
-    const score = parseFloat(String(row.score ?? ''));
-    rows.push({ num: row.num, company: row.company || '', score: Number.isFinite(score) ? score : null, status: row.status || '' });
+    // The shared reader: `4,4/5`, `４.４/5` and `**4.4/5**` are all 4.4 (#9272).
+    // Its 0 means the cell holds no number; that becomes null, not 0 — a zero
+    // would silently land the row in the lowest band.
+    const score = parseScore(row.score);
+    rows.push({ num: row.num, company: row.company || '', score: score > 0 ? score : null, status: row.status || '' });
   }
   return rows;
 }
@@ -208,16 +260,84 @@ function loadJournals(workspaceRoot) {
   const journals = new Map();
   const dir = join(workspaceRoot, 'data', 'outcomes');
   if (!existsSync(dir)) return journals;
+
+  // Collect the tracker numbers present, then resolve each ONE directory.
+  // Directory shape is {num}_{company_slug}_{role_slug} (outcome.mjs), and a
+  // row can have more than one: before the slug was pinned, editing the
+  // tracker's Role cell between two recordings started a second directory and
+  // split the append-only journal in half. Iterating entries and calling
+  // journals.set() per directory meant whichever sorted last won — so which
+  // half of the history calibration saw came down to alphabetical order.
+  // outcomeDirsFor() puts the most recently written journal first.
+  const nums = new Set();
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    // Directory shape is {num}_{company_slug}_{role_slug} (outcome.mjs).
     const numMatch = entry.name.match(/^(\d+)_/);
-    if (!numMatch) continue;
-    const logPath = join(dir, entry.name, 'outcome.md');
-    if (!existsSync(logPath)) continue;
-    journals.set(parseInt(numMatch[1], 10), parseOutcomeJournal(readFileSync(logPath, 'utf-8')));
+    if (numMatch) nums.add(parseInt(numMatch[1], 10));
+  }
+  for (const num of nums) {
+    const dirs = outcomeDirsFor(dir, num);
+    const logPath = dirs.length ? join(dir, dirs[0], 'outcome.md') : null;
+    if (!logPath || !existsSync(logPath)) continue;
+    const journal = parseOutcomeJournal(readFileSync(logPath, 'utf-8'));
+    // A split is reported rather than silently resolved: repairing it means
+    // moving a user's recorded artifacts, which a read-only report must not do.
+    if (dirs.length > 1) journal.splitAcross = dirs;
+    journals.set(num, journal);
   }
   return journals;
+}
+
+/**
+ * Per-row stage-reached evidence from the transition ledger, the status-log.tsv
+ * beside the tracker that set-status writes through statusLogPath()
+ * ({num}\t{date}\t{from}\t{to}\t{source}\t{note}). A row reached interview if any
+ * surviving transition entered OR left Interview/Offer/Hired; reached offer if
+ * it entered OR left Offer/Hired. Offer implies interview. With no ledger,
+ * calibration falls back to journals and current tracker status.
+ * @returns {Map<number, {reachedInterview:boolean, reachedOffer:boolean}>}
+ */
+export function loadLedgerReached(appsFile, states = loadCanonicalStates(STATES_FILE)) {
+  const reached = new Map();
+  // Beside the tracker, where every writer puts it and loadClosedNoResponse()
+  // below reads it. <workspace>/data/ is that place only for the default
+  // tracker, so a CAREER_OPS_TRACKER elsewhere or a root-level applications.md
+  // lost every interview the ledger recorded.
+  const logPath = statusLogPath(appsFile);
+  if (!existsSync(logPath)) return reached;
+  // Replay undo retractions before using a transition as outcome evidence.
+  const timelines = replayObservations(parseStatusLog(readFileSync(logPath, 'utf-8'), states).observations);
+  const OFFER_PLUS = new Set(['Offer', 'Hired']);
+  for (const [num, timeline] of timelines) {
+    const reachedOffer = timeline.some(({ from, to }) => OFFER_PLUS.has(from) || OFFER_PLUS.has(to));
+    const reachedInterview = reachedOffer || timeline.some(({ from, to }) => from === 'Interview' || to === 'Interview');
+    reached.set(num, { reachedInterview, reachedOffer });
+  }
+  return reached;
+}
+
+/**
+ * Maps each tracker number to the status set by close-stale, when close-stale
+ * made the latest transition for that number. Duplicate tracker numbers are
+ * skipped (#1704), missing file will return an empty Map.
+ *
+ * @param {string} appsFile
+ * @param {Array<{num:number}>} rows
+ * @param {object[]} states - loadCanonicalStates() output
+ * @returns {Map<number, string>}
+ */
+export function loadClosedNoResponse(appsFile, rows, states) {
+  const closed = new Map();
+  const logPath = statusLogPath(appsFile);
+  if (!existsSync(logPath)) return closed;
+  const timelines = replayObservations(parseStatusLog(readFileSync(logPath, 'utf-8'), states).observations);
+  const rowCount = new Map();
+  for (const row of rows) rowCount.set(row.num, (rowCount.get(row.num) ?? 0) + 1);
+  for (const [num, timeline] of timelines) {
+    const last = timeline[timeline.length - 1];
+    if (last?.source === CLOSE_STALE_SOURCE && rowCount.get(num) === 1) closed.set(num, last.to.toLowerCase());
+  }
+  return closed;
 }
 
 function renderHuman(result) {
@@ -313,6 +433,39 @@ function selfTest() {
   const pop = computeCalibration([mk(1, 4.2, 'Evaluated'), mk(2, 2.1, 'Discarded')], new Map(), { minBandN: 2 });
   t('never-applied excluded', pop.resolved === 0 && pop.inFlight === 0);
 
+  // Ledger evidence resolves stage-reached even when the current status is
+  // terminal: a declined offer (now Discarded) counts as reachedOffer, an
+  // interview that ended in Rejected counts as reachedInterview, and a Discarded
+  // row with no ledger history stays outside the population.
+  const led = computeCalibration(
+    [mk(1, 4.6, 'Discarded'), mk(2, 4.5, 'Rejected'), mk(3, 4.2, 'Discarded')],
+    new Map(),
+    { minBandN: 2, reached: new Map([[1, { reachedInterview: true, reachedOffer: true }], [2, { reachedInterview: true, reachedOffer: false }]]) },
+  );
+  const ledHigh = led.bands.find((b) => b.band === '>=4.5');
+  t('ledger resolves declined offer as reachedOffer', ledHigh.offers === 1 && ledHigh.interviews === 2 && led.resolved === 2);
+  t('ledger leaves history-less Discarded excluded', led.bands.find((b) => b.band === '4.0-4.4').n === 0);
+  // A journal still outranks the ledger (explicit /outcome record wins).
+  const ledVsJournal = computeCalibration(
+    [mk(1, 4.6, 'Discarded')], new Map([[1, J('rejected')]]),
+    { minBandN: 1, reached: new Map([[1, { reachedInterview: true, reachedOffer: true }]]) },
+  );
+  t('journal outranks ledger', ledVsJournal.bands.find((b) => b.band === '>=4.5').offers === 0);
+  // A row in closedNoResponse resolves as no_response while its status is
+  // unchanged. Ledger interview evidence outranks closedNoResponse.
+  const closed = computeCalibration(
+    [mk(1, 4.2, 'Discarded'), mk(2, 4.2, 'SKIP'), mk(3, 4.2, 'Applied'), mk(4, 4.6, 'Discarded'), mk(5, 4.2, 'Responded'), mk(6, 4.2, 'Responded')],
+    new Map(),
+    {
+      minBandN: 1,
+      reached: new Map([[4, { reachedInterview: true, reachedOffer: false }]]),
+      closedNoResponse: new Map([[1, 'discarded'], [2, 'skip'], [3, 'discarded'], [4, 'discarded'], [5, 'responded']]),
+    },
+  );
+  t('closedNoResponse row resolves as no_response', closed.resolved === 4 && closed.inFlight === 2);
+  t('closedNoResponse row is a negative outcome', closed.bands.find((b) => b.band === '4.0-4.4')?.interviews === 0);
+  t('ledger interview evidence outranks closedNoResponse', closed.bands.find((b) => b.band === '>=4.5')?.interviews === 1);
+
   if (failures.length) {
     console.error(`❌ calibrate self-test: ${failures.length} failure(s):\n  - ${failures.join('\n  - ')}`);
     process.exit(1);
@@ -327,18 +480,43 @@ function selfTest() {
 // it, importing this module to unit-test its exports would run the whole CLI
 // against the real tracker inside the test process.
 import { isMainModule } from './lib/is-main-module.mjs';
+import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
+
+// Derived from the flags this file actually accepts, so `--help` cannot
+// describe an option that does not exist.
+const KNOWN_FLAGS = ['--json', '--min-band-n', '--self-test', '--help', '-h'];
+const USAGE = `Usage:
+  node calibrate.mjs [--json] [--min-band-n <n>] [--self-test]
+
+  --json           full JSON to stdout
+  --min-band-n <n> per-band sample floor (default 5)
+  --self-test      run the built-in checks
+  --help, -h   print this and exit`;
 
 if (isMainModule(import.meta.url)) {
   const argv = process.argv.slice(2);
+  // An empty or blank operand is a MISSING value whichever way it was spelled:
+  // check before validateFlags so `--min-band-n "" --help` exits 1 just like `--min-band-n= --help`.
+  const minBandRaw = hasFlag(argv, '--min-band-n') ? (flagValue(argv, '--min-band-n') ?? '') : undefined;
+  const minBandText = minBandRaw === undefined ? '' : minBandRaw.trim();
+  if (minBandRaw !== undefined && minBandText === '') {
+    console.error('Error: --min-band-n requires a value');
+    process.exit(1);
+  }
+  // BEFORE any work: validateFlags handles missing operand (`--min-band-n`)
+  // and `--help`/`-h`.
+  validateFlags(argv, KNOWN_FLAGS, USAGE, { valueFlags: ['--min-band-n'], requireOperand: true });
   if (argv.includes('--self-test')) selfTest();
 
-  const minFlagIdx = argv.indexOf('--min-band-n');
-  const minBandN = minFlagIdx !== -1 ? parseInt(argv[minFlagIdx + 1], 10) : 5;
-  if (!Number.isInteger(minBandN) || minBandN < 1) {
+  // indexOf() cannot see `--min-band-n=3`, which ran on the default floor of 5,
+  // and parseInt read `2.5` as 2 and `3abc` as 3, each at exit 0. The value has
+  // to be a whole number of at least 1, in either flag spelling.
+  const minBandN = minBandRaw === undefined ? 5 : (/^[1-9]\d*$/.test(minBandText) ? Number(minBandText) : NaN);
+  if (!Number.isSafeInteger(minBandN) || minBandN < 1) {
     console.error('--min-band-n must be a positive integer');
     process.exit(2);
   }
-  const appsFile = resolveTrackerPath(CAREER_OPS);
+  const appsFile = resolveTrackerPath(DATA_ROOT);
   if (!existsSync(appsFile)) {
     console.error(`No tracker found at ${appsFile} — nothing to calibrate yet.`);
     process.exit(1);
@@ -346,7 +524,10 @@ if (isMainModule(import.meta.url)) {
   const workspaceRoot = resolveWorkspaceRoot(appsFile);
   const rows = loadTrackerRows(appsFile);
   const journals = loadJournals(workspaceRoot);
-  const result = computeCalibration(rows, journals, { minBandN });
+  const states = loadCanonicalStates(STATES_FILE);
+  const reached = loadLedgerReached(appsFile, states);
+  const closedNoResponse = loadClosedNoResponse(appsFile, rows, states);
+  const result = computeCalibration(rows, journals, { minBandN, reached, closedNoResponse });
   if (argv.includes('--json')) console.log(JSON.stringify(result, null, 2));
   else console.log(renderHuman(result));
 }

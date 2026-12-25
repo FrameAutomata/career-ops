@@ -1,0 +1,21 @@
+{
+  "name": "career-ops-plugin-keenable",
+  "id": "keenable",
+  "repo": "https://github.com/keenableai/career-ops-plugin-keenable",
+  "author": "keenableai",
+  "hooks": [
+    "search",
+    "provider"
+  ],
+  "description": "Find job postings on employers' own ATS pages (Greenhouse, Lever, Ashby and more) with Keenable web search; works with no API key.",
+  "requiredEnv": [],
+  "allowedHosts": [
+    "api.keenable.ai"
+  ],
+  "skill": true,
+  "license": "MIT",
+  "version": "0.1.1",
+  "sha": "20014b107fcc342e7d2936a829d921619e66c66a",
+  "registrationIssue": "https://github.com/career-ops-hq/career-ops/issues/5685",
+  "addedAt": "2026-10-22"
+}

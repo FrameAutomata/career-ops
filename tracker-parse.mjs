@@ -12,12 +12,30 @@
  * leading pipe, so the first real column ("#"/num) is index 1.
  */
 
-import { readFileSync } from 'fs';
+import { existsSync, readFileSync, readdirSync } from 'fs';
+import { join } from 'path';
+import { createHash } from 'node:crypto';
 
 /** The original fixed 9-column layout (num … notes at indices 1 … 9). */
 export const LEGACY_COLMAP = {
   num: 1, date: 2, company: 3, role: 4, score: 5, status: 6, pdf: 7, report: 8, notes: 9,
 };
+
+/**
+ * The content of a tracker created from nothing, the one skeleton every
+ * creator writes (doctor --init-templates, merge-tracker.mjs,
+ * import-tracker.mjs, and the web's application-kit route by copy). It carries
+ * the URL column so posting-URL dedup works from the first merge; a tracker
+ * created without it fell back to fuzzy company+role matching until someone
+ * ran `merge-tracker.mjs --backfill-urls`.
+ */
+export const NEW_TRACKER_CONTENT = [
+  '# Applications Tracker',
+  '',
+  '| # | Date | Company | Role | Score | Status | PDF | Report | Notes | URL |',
+  '|---|------|---------|------|-------|--------|-----|--------|-------|-----|',
+  '',
+].join('\n');
 
 /**
  * Header text (lowercased) → canonical field name. Includes ES aliases.
@@ -61,6 +79,33 @@ export const SCORE_CELL_RE = /^\d+(?:\.\d+)?\/5$/;
 export function looksLikeScoreCell(v) {
   const t = String(v ?? '').replace(/\*\*/g, '').trim();
   return SCORE_CELL_RE.test(t) || t === 'N/A' || t === 'DUP' || t === '—' || t === '-';
+}
+
+function foldScoreText(s) {
+  // Fullwidth digits and a fullwidth dot or comma (a CJK keyboard, or a paste
+  // from Word) are the same number. Leaving them out made the regex skip to
+  // the ASCII "5" after the slash, and dedup then kept that row as a 5.
+  return String(s ?? '').replace(/[\uFF10-\uFF19\uFF0E\uFF0C]/g, (ch) => {
+    const code = ch.charCodeAt(0);
+    if (code === 0xFF0E) return '.';
+    if (code === 0xFF0C) return ',';
+    return String.fromCharCode(code - 0xFEE0);
+  });
+}
+
+/**
+ * Parse numeric score from a Score cell string.
+ *
+ * Extracts the first number (including decimals), stripping markdown bold syntax.
+ * Normalizes European decimal comma to dot. Returns 0 when no numeric value is
+ * present, preserving the documented tracker 'no score' sentinel (#2803).
+ *
+ * @param {string} [s] - Raw score cell such as `4.2/5` or `**4.2/5**`.
+ * @returns {number} Parsed score, or 0 when no numeric value is present.
+ */
+export function parseScore(s) {
+  const m = foldScoreText(s).replace(/\*\*/g, '').match(/(\d+(?:[.,]\d+)?)/);
+  return m ? parseFloat(m[1].replace(',', '.')) : 0;
 }
 
 /**
@@ -130,10 +175,20 @@ export function isHeaderRow(line) {
 
 /**
  * Given the two adjacent cells that carry score and status in EITHER order,
- * identify which is which by content — the score cell is recognizable by
- * pattern (`looksLikeScoreCell`), statuses never are. This lets TSV ingestion
- * tolerate the two known column orders (batch TSV writes status-then-score;
- * `applications.md` is score-then-status) instead of trusting position.
+ * identify which is which by content. This lets HEADERLESS TSV ingestion
+ * tolerate the two known column orders (legacy batch TSV writes
+ * status-then-score; `applications.md` is score-then-status) instead of
+ * trusting position.
+ *
+ * This discriminator is INCOMPLETE, and that is why headed additions exist
+ * (#3517). The comment here used to claim "statuses never are" recognizable as
+ * a score. That is false: `looksLikeScoreCell` accepts `—` and `-` as score
+ * sentinels (#1799), and `normalize-statuses.mjs` accepts the same two glyphs
+ * (plus empty) as a status meaning Discarded. So a discarded, never-scored row
+ * carries `—` in BOTH cells and no content rule can order them. That row is
+ * refused rather than guessed at — but refusing is still a failure to ingest,
+ * so writers should emit a header row and let ingestion resolve by NAME
+ * (`resolveTsvColumns`), which has no undecidable case at all.
  *
  * Returns null when the order is undecidable — neither cell, or BOTH cells, look
  * like a score — so callers can fail loudly rather than merge a silent swap.
@@ -150,19 +205,125 @@ export function resolveScoreStatus(a, b) {
 }
 
 /**
+ * The canonical fields a HEADED tracker addition must label before its header
+ * is usable. Deliberately wider than REQUIRED_HEADER_FIELDS (which describes
+ * `applications.md`, a file whose optional columns are the user's business):
+ * an addition is machine-generated in one shot, every one of these has a
+ * documented value, and a header that omits one is a broken emitter — better
+ * caught at the header than silently merged as an empty cell.
+ *
+ * `notes`, `via`, `location` and `url` stay optional, matching the TSV contract
+ * in AGENTS.md.
+ */
+export const TSV_REQUIRED_FIELDS = ['num', 'date', 'company', 'role', 'score', 'status', 'pdf', 'report'];
+
+/**
+ * The header line an in-repo TSV writer emits above its data row. Order is
+ * arbitrary by construction — ingestion resolves by name — so this exists only
+ * so the several writers cannot drift into slightly different LABEL spellings,
+ * which is the one thing name resolution cannot absorb.
+ */
+export const TSV_ADDITION_HEADER = ['num', 'date', 'company', 'role', 'status', 'score', 'pdf', 'report', 'notes'].join('\t');
+
+/** Recognized labels a first row needs before it is READ as a header at all. */
+const TSV_HEADER_MIN_LABELS = 3;
+
+/**
+ * Whether the first row of an addition file is meant to be a header row.
+ *
+ * Separate from "is this header VALID": a row that looks like a header but does
+ * not resolve must be reported, not silently reinterpreted as data and merged
+ * through the positional path — that would turn a typo'd label into exactly the
+ * silent column swap headers exist to prevent.
+ *
+ * Two signals, both required: the first cell is not a tracker number (a data
+ * row always leads with one), and at least three cells carry recognized column
+ * labels. A data row would have to put three different header words in three
+ * different cells to false-positive.
+ *
+ * @param {string[]} cells - Raw cells of the first row.
+ * @returns {boolean}
+ */
+export function looksLikeTsvHeaderRow(cells) {
+  if (!Array.isArray(cells) || cells.length < TSV_HEADER_MIN_LABELS) return false;
+  if (/^\d+$/.test(String(cells[0] ?? '').trim())) return false;
+  const recognized = new Set();
+  for (const c of cells) {
+    const key = HEADER_ALIASES[String(c ?? '').trim().toLowerCase()];
+    if (key != null) recognized.add(key);
+  }
+  return recognized.size >= TSV_HEADER_MIN_LABELS;
+}
+
+/**
+ * Resolve a tracker addition's header row to field name → column index, using
+ * the same shared alias table as the markdown tracker (tracker-aliases.json),
+ * so the two name-resolution surfaces cannot drift.
+ *
+ * Reports rather than throws: the caller owns the warning text and the
+ * skip-this-file decision.
+ *
+ * @param {string[]} cells - Raw cells of the header row.
+ * @returns {{map: Object<string,number>, missing: string[], duplicates: string[], unknown: string[]}}
+ */
+export function resolveTsvColumns(cells) {
+  const map = {};
+  const duplicates = [];
+  const unknown = [];
+  (cells || []).forEach((c, i) => {
+    const label = String(c ?? '').trim();
+    if (!label) return;
+    const key = HEADER_ALIASES[label.toLowerCase()];
+    if (key == null) { unknown.push(label); return; }
+    // First occurrence wins for the map, but a repeat is still reported: two
+    // columns claiming the same field is an emitter bug, and picking one of
+    // them is the guess this whole path exists to avoid.
+    if (map[key] != null) { duplicates.push(key); return; }
+    map[key] = i;
+  });
+  const missing = TSV_REQUIRED_FIELDS.filter(k => map[k] == null);
+  return { map, missing, duplicates, unknown };
+}
+
+// The dashboard also reads legacy rows with a leading pipe and tab-separated
+// cells. Opt in only where readers/writers handle that format: other writers
+// still rebuild pipe rows and must not silently start accepting tab rows. A tab
+// inside a normal pipe table is ordinary whitespace, not a column delimiter.
+export function trackerRowSeparator(line) {
+  return line.includes('\t') && line.split('|').length <= 3 ? '\t' : '|';
+}
+
+/** Return raw cells in the same index space as line.split('|'). */
+export function splitTrackerCells(line) {
+  if (trackerRowSeparator(line) === '|') return line.split('|');
+  const opening = line.indexOf('|');
+  if (opening < 0) return line.split('|');
+  const closing = line.trimEnd().endsWith('|') ? line.lastIndexOf('|') : -1;
+  const body = line.slice(opening + 1, closing > opening ? closing : undefined);
+  return [line.slice(0, opening), ...body.split('\t'), ...(closing > opening ? [line.slice(closing + 1)] : [])];
+}
+
+/**
  * Scan the table for a header row and build a field-name → column-index map.
  * Indexing matches `line.split('|')`. Returns null — caller should fall back to
  * LEGACY_COLMAP — unless the essential columns are all present, so a stray pipe
  * line can't yield a bogus mapping.
  *
  * @param {string[]} lines - All lines of applications.md.
+ * @param {{allowTabs?: boolean, allowIndentation?: boolean}} [options] - Explicit legacy-layout support.
  * @returns {Object<string,number>|null}
  */
-export function detectColumns(lines) {
+export function detectColumns(lines, { allowTabs = false, allowIndentation = false } = {}) {
   for (const line of lines) {
-    if (!line.startsWith('|')) continue;
-    const map = headerSchemaMap(line.split('|').map(s => s.trim().toLowerCase()));
-    if (map) return map;
+    if (!(allowIndentation ? line.trimStart() : line).startsWith('|')) continue;
+    const cells = allowTabs ? splitTrackerCells(line) : line.split('|');
+    const map = headerSchemaMap(cells.map(s => s.trim().toLowerCase()));
+    if (map) {
+      // Real cell count, not the map's highest index: an unmapped trailing
+      // column is still a column of the file.
+      COLMAP_WIDTH.set(map, cells.length - (line.trimEnd().endsWith('|') ? 2 : 1));
+      return map;
+    }
   }
   return null;
 }
@@ -170,10 +331,26 @@ export function detectColumns(lines) {
 /**
  * Convenience: detect the header layout, falling back to the legacy fixed one.
  * @param {string[]} lines
+ * @param {{allowTabs?: boolean, allowIndentation?: boolean, allowLegacyHeader?: boolean}} [options]
  * @returns {Object<string,number>}
  */
-export function resolveColumns(lines) {
-  return detectColumns(lines) || LEGACY_COLMAP;
+export function resolveColumns(lines, options) {
+  const map = detectColumns(lines, options);
+  if (map) return map;
+  if (options?.allowLegacyHeader) {
+    // Prefer a normal header. Only trust an indented or tab-separated
+    // alternative directly above the separator and first writable pipe row.
+    // A sample elsewhere in a headerless file must not reorder its columns.
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].startsWith('|')) continue;
+      if (i >= 2 && isSeparatorRow(splitTrackerCells(lines[i - 1]).join('|').trimStart())) {
+        const header = detectColumns([lines[i - 2]], { allowIndentation: true, allowTabs: true });
+        if (header && parseTrackerRow(lines[i], header)?.num > 0) return header;
+      }
+      if (parseTrackerRow(lines[i])?.num > 0) break;
+    }
+  }
+  return LEGACY_COLMAP;
 }
 
 /**
@@ -184,11 +361,21 @@ export function resolveColumns(lines) {
  *
  * @param {string} line - One line from applications.md.
  * @param {Object<string,number>} [colmap] - From resolveColumns(); defaults to legacy.
- * @returns {object|null} `{num,date,company,role,score,status,pdf,report,notes,location?,raw}`.
+ * @param {{allowTabs?: boolean, allowIndentation?: boolean}} [options] - Opt in only when writes preserve this layout.
+ * @returns {object|null} `{num,date,company,role,score,status,pdf,report,notes,url,location?,via?,raw}`.
  */
-export function parseTrackerRow(line, colmap = LEGACY_COLMAP) {
-  if (typeof line !== 'string' || !line.startsWith('|')) return null;
-  const parts = line.split('|').map(s => s.trim());
+// The physical width of the header a column map came from. `parseTrackerRow`
+// needs it to tell a row with a stray pipe from a row that is simply wider than
+// the map: a layout whose last column is one no field claims (a user's own
+// `| Contact |`) leaves that column out of the map, so the map's highest index
+// is one short of the file's real width, and folding on it would swallow the
+// user's column into Notes. A WeakMap keeps the map's own shape unchanged -
+// every caller does `Math.max(...Object.values(colmap))` on it.
+const COLMAP_WIDTH = new WeakMap();
+
+export function parseTrackerRow(line, colmap = LEGACY_COLMAP, { allowTabs = false, allowIndentation = false } = {}) {
+  if (typeof line !== 'string' || !(allowIndentation ? line.trimStart() : line).startsWith('|')) return null;
+  const parts = (allowTabs ? splitTrackerCells(line) : line.split('|')).map(s => s.trim());
   // Dynamic width guard: a complete row splits into leading '' + one cell per
   // column (+ trailing '' when the row ends with a pipe). Anything shorter is
   // missing a cell, and a missing INTERIOR cell shifts every later column one
@@ -198,9 +385,37 @@ export function parseTrackerRow(line, colmap = LEGACY_COLMAP) {
   // still complete (tracker-utils rebuildRow supports them).
   const width = Math.max(...Object.values(colmap)) + (line.trimEnd().endsWith('|') ? 2 : 1);
   if (parts.length < width) return null;
-  const num = parseInt(parts[colmap.num], 10);
+  // A pipe typed into a free-text cell splits it into extra cells, and every
+  // column to its right moves one place: `asked about C|C++` in Notes left the
+  // URL cell holding `C++`, which `extractCellUrl` then reads as no URL at all.
+  // Notes is the column users type prose into, so the extra cells fold back
+  // there and the columns the layout declares to its right keep their own
+  // values. Same repair tracker.mjs's own parser makes (#9704); this is the
+  // shared reader, so every script that goes through it sees the same row.
+  let cells = parts;
+  const notesAt = colmap.notes;
+  // The file's own column count when the map came from a header; the map's
+  // highest index only when it did not (the legacy layout, a bare colmap).
+  const physical = COLMAP_WIDTH.get(colmap) ?? Math.max(...Object.values(colmap));
+  const expected = physical + (line.trimEnd().endsWith('|') ? 2 : 1);
+  if (notesAt != null && parts.length > expected) {
+    const trailing = physical - notesAt;
+    const tailStart = parts.length - (line.trimEnd().endsWith('|') ? 1 : 0) - trailing;
+    if (trailing >= 0 && tailStart > notesAt) {
+      cells = [
+        ...parts.slice(0, notesAt),
+        parts.slice(notesAt, tailStart).join(' | '),
+        ...parts.slice(tailStart),
+      ];
+    }
+  }
+  // Read the number from the folded cells: a layout that puts Notes left of
+  // the number is legal, and there the fold rewrites the cells the number
+  // sits in - a number read from the pre-fold split is the note's tail
+  // (#9718 review).
+  const num = parseInt(cells[colmap.num], 10);
   if (isNaN(num)) return null;
-  const at = (k) => (colmap[k] != null ? (parts[colmap[k]] ?? '') : '');
+  const at = (k) => (colmap[k] != null ? (cells[colmap[k]] ?? '') : '');
   const row = {
     num,
     date: at('date'),
@@ -211,23 +426,96 @@ export function parseTrackerRow(line, colmap = LEGACY_COLMAP) {
     pdf: at('pdf'),
     report: at('report'),
     notes: at('notes'),
+    // The posting URL, always the HREF rather than the raw cell (#3516): the
+    // cell is written as a markdown link, and `normalizeUrl('[l](u)')` returns
+    // '' — which every consumer reads as "this row has no URL", not as a parse
+    // failure. Always present (''), never conditional on the column existing,
+    // so `row.url` means the same thing on every tracker layout.
+    url: extractCellUrl(at('url')),
     raw: line,
   };
   if (colmap.location != null) row.location = at('location');
   if (colmap.via != null) row.via = at('via');
+  // No `row.url = at('url')` here. `url` is set above, always the HREF, and
+  // scan.mjs's same-title requisition dedup (#4267) reads it off this row:
+  // re-assigning the raw cell hands it `[label](href)`, from which no
+  // requisition id can be extracted, so two distinct openings read as one.
   return row;
 }
 
 /**
- * Extract report IDs referenced by one tracker Report cell.
+ * Hash of every parsed cell of a tracker row except Status.
  *
- * Both the numeric markdown label and the local report filename are returned.
- * Keeping both makes tracker drift visible instead of silently trusting one
- * side of a malformed link. External URLs are ignored even when their path
- * happens to contain a reports/ segment.
+ * A reviewer that shows a row, asks a human, and then hands the write to
+ * set-status.mjs (`--expect-row`) needs to know the row it writes is still the
+ * one that was shown. Status is left out because it has its own guard
+ * (`--expect-status`), and `raw` because it repeats the status cell.
  *
- * @param {string} reportCell - Raw Report cell value.
- * @returns {number[]} Unique positive report IDs in encounter order.
+ * @param {object} row - parseTrackerRow output (extra keys such as lineIdx are ignored).
+ * @returns {string} Lowercase SHA-256 hex digest.
+ */
+export function trackerRowIdentity(row) {
+  const cells = ['num', 'date', 'company', 'role', 'score', 'pdf', 'report', 'notes', 'url', 'location', 'via']
+    .map(key => [key, row[key] ?? null]);
+  return createHash('sha256').update(JSON.stringify(cells), 'utf8').digest('hex');
+}
+
+// Matches the req/job-number labels actually seen in this tracker's free-text
+// Notes column: `R_1488728`, `Req PRACT011038`, `Req #1311`, `REQ-2026-32061`,
+// `Job 202606-116491`, `Job ID 65136`, `Posting ID 5340`, `JR00124259`,
+// `Ref R2857957`. The label is required so we don't grab an unrelated number
+// (a salary figure, a date fragment) — only text explicitly tagged as a
+// req/job/posting/reference id counts.
+//
+// One id-parameter name may sit between the label and the id (`job id gh_jid
+// 1234567`, where `gh_jid` is the Greenhouse parameter the id came from). The id
+// must contain a digit, so without this skip the parameter name ended the match
+// and the row lost its req id. Only named id parameters are skipped, never any
+// snake_case word: `job posted_at 2026-10-01` must not read the date as an id,
+// since two rows with different dates would then block a legitimate merge.
+//
+// The label may also be spelled out with "ID", "Number" or "No." (`Req ID: 1311`,
+// `Requisition Number 1311`, `Req No. 1311`). Two limits keep other text as it was:
+// - "no" is also a word, so it counts only with a `.`, `:` or `#` after it, and
+//   nothing but whitespace may sit between it and the label. Otherwise
+//   `Posting: no H1B sponsorship` would read H1B as an id.
+// - An id that starts with a label of its own is left to that label:
+//   `Req ID: JR25919` reads 25919, the same as a bare `JR25919`.
+export const REQ_NUMBER_RE = /\b(?:job\s*id|posting\s*id|(?:requisition|req|job|posting|ref(?:erence)?)\s*(?:(?:id|number)(?=[\s:#])|no(?:\.|(?=\s*[:#])))(?![\s:#_-]*(?:req|jr|job|posting|ref|r_))|requisition|req|jr|job|posting|ref(?:erence)?|r_)(?:[\s:#-]+(?:gh_jid|(?:job|req|requisition|posting)_id)(?=[\s:#-]))?[\s:#_-]*([a-z][a-z0-9-]*\d[a-z0-9-]*|\d[a-z0-9-]*)\b/i;
+
+/**
+ * Extract a req/job/posting number from a tracker Notes cell, if present.
+ *
+ * Tier-3 duplicate detection (company + fuzzy role match) has no awareness of
+ * req numbers on its own, which lets two distinct postings at the same company
+ * with similarly-worded titles collapse into one row (#1524 — e.g. two TD Bank
+ * L&D postings distinguished only by `R_1494379` vs `R_1488728`). This helper
+ * pulls out that number so the caller can treat a confirmed mismatch as proof
+ * the rows are NOT duplicates, without touching cases where no number is
+ * present on either side. Shared by merge-tracker.mjs (tracker merge) and
+ * scan.mjs (company+role scan dedupe).
+ *
+ * @param {string} notes - Raw Notes cell from a tracker row or TSV addition.
+ * @returns {string|null} Uppercased req/job number, or null when none is found.
+ */
+export function extractReqNumber(notes) {
+  if (!notes) return null;
+  const m = String(notes).match(REQ_NUMBER_RE);
+  return m ? m[1].toUpperCase() : null;
+}
+
+/**
+ * The destination of one markdown link, given everything between `](` and the
+ * matching `)`.
+ *
+ * Deliberately not a `\(([^)]+)\)` one-liner: a destination may be wrapped in
+ * angle brackets, may contain balanced parentheses, and may escape either.
+ * Getting that wrong truncates the destination — and for the URL cell a
+ * truncated href is worse than none at all, because normalizeUrl() still parses
+ * it and it becomes a WRONG dedup key rather than an absent one.
+ *
+ * @param {string} raw - Text after `](`, up to the closing paren.
+ * @returns {string|null} The destination, or null when there is none.
  */
 function markdownLinkDestination(raw) {
   const value = String(raw).trimStart();
@@ -260,7 +548,52 @@ function markdownLinkDestination(raw) {
   return destination ? destination.replace(/\\([\\()<> ])/g, '$1') : null;
 }
 
-function parseMarkdownLinks(value) {
+/**
+ * Every markdown link in a string, as `{label, target}` in encounter order.
+ *
+ * Shared by the two tracker cells that carry links — `Report`
+ * (`[61](../reports/061-….md)`) and `URL` (`[ashby](https://…)`, #3516) — so
+ * the strict destination handling above can never be half-applied to one of
+ * them. Every script that reads a link out of either cell goes through here
+ * (or through firstLinkTarget / soleMarkdownLink below): a private
+ * `\]\(([^)]+)\)` copy cut a report named `001-acme-(berlin)-….md` short at
+ * the first `)`, so set-status --report-link refused the row and
+ * verify-pipeline called a present report missing (#5482).
+ *
+ * @param {string} value - A raw tracker cell.
+ * @returns {{label: string, target: string}[]}
+ */
+export function parseMarkdownLinks(value) {
+  return scanMarkdownLinks(value).map(({ label, target }) => ({ label, target }));
+}
+
+/**
+ * The destination of the first markdown link in a cell, or null when the cell
+ * holds none.
+ *
+ * @param {string} value - A raw tracker cell.
+ * @returns {string|null}
+ */
+export function firstLinkTarget(value) {
+  return scanMarkdownLinks(String(value ?? ''))[0]?.target ?? null;
+}
+
+/**
+ * The cell's one link, when the trimmed cell is exactly one markdown link and
+ * nothing else; null otherwise (no link, two links, or text around it).
+ *
+ * @param {string} value - A raw tracker cell.
+ * @returns {{label: string, target: string}|null}
+ */
+export function soleMarkdownLink(value) {
+  const cell = String(value ?? '').trim();
+  const links = scanMarkdownLinks(cell);
+  if (links.length !== 1 || links[0].start !== 0 || links[0].end !== cell.length) return null;
+  return { label: links[0].label, target: links[0].target };
+}
+
+// parseMarkdownLinks plus each link's span in `value` (`end` exclusive).
+function scanMarkdownLinks(value) {
   const links = [];
   let cursor = 0;
   while (cursor < value.length) {
@@ -275,8 +608,11 @@ function parseMarkdownLinks(value) {
         break;
       }
     }
-    if (labelEnd === -1 || value[labelEnd + 1] !== '(') {
-      cursor = labelStart + 1;
+    // Any opener inside this label reaches the same closing bracket.
+    // Once we exhaust the cell, there is no later complete label to try.
+    if (labelEnd === -1) break;
+    if (value[labelEnd + 1] !== '(') {
+      cursor = labelEnd + 1;
       continue;
     }
 
@@ -293,57 +629,215 @@ function parseMarkdownLinks(value) {
       }
     }
     if (linkEnd === -1) {
-      cursor = labelStart + 1;
+      // Retry from after the label so a valid link inside a malformed
+      // destination can still be found.
+      cursor = labelEnd + 1;
       continue;
     }
 
     const target = markdownLinkDestination(value.slice(labelEnd + 2, linkEnd));
-    if (target != null) links.push({ label: value.slice(labelStart + 1, labelEnd), target });
+    if (target != null) links.push({ label: value.slice(labelStart + 1, labelEnd), target, start: labelStart, end: linkEnd + 1 });
     cursor = linkEnd + 1;
   }
   return links;
 }
 
-export function extractTrackerReportNumbers(reportCell, notesCell = '') {
+// A semicolon in a Markdown link title belongs to the link, not the list.
+export function splitNoteSegments(notes) {
+  if (!notes.includes('; ') || !notes.includes('](')) return notes.split('; ');
+  const parts = [];
+  const links = scanMarkdownLinks(notes);
+  let start = 0, i = 0;
+  for (const { index } of notes.matchAll(/; /g)) {
+    while (i < links.length && links[i].end <= index) i++;
+    if (links[i]?.start < index) continue;
+    parts.push(notes.slice(start, index));
+    start = index + 2;
+  }
+  parts.push(notes.slice(start));
+  return parts;
+}
+
+// Spans of merge-tracker's "Report: <link>." fields inside free-form Notes.
+// Keep the original Markdown, including escaped or balanced parentheses.
+export function markedNotesReportLinks(notes) {
+  const fields = [];
+  const markers = [...notes.matchAll(/(?:^|\s)(Report:\s*)(?=\[)/gi)];
+  if (!markers.length) return fields;
+  const links = scanMarkdownLinks(notes);
+  let i = 0;
+  for (const marker of markers) {
+    const from = marker.index + marker[0].length;
+    while (i < links.length && links[i].end <= from) i++;
+    const link = links[i];
+    if (!link) break;
+    // An unmatched '[' in earlier prose can make the scanned label start
+    // before the marker. Never take a marker from the destination or title.
+    if (from < link.start || from > link.start + link.label.length) continue;
+    // Consume the complete link once, including any "Report: [" in its label.
+    i++;
+    const end = link.end;
+    // Only the last field in the cell can omit the writer's period.
+    if (end !== notes.length && !/^\.(?=;?(?:\s|$))/.test(notes.slice(end))) continue;
+    fields.push({
+      start: from - marker[1].length,
+      end: end < notes.length ? end + 1 : end,
+      link: notes.slice(from, end),
+      reportNumber: reportNumberFromTarget(link.target),
+    });
+  }
+  return fields;
+}
+
+/**
+ * The posting URL a tracker `URL` cell points at, in either written form.
+ *
+ * The cell is written as a markdown link (`[careers.acme.com](https://…)`) so
+ * the table stays readable — a raw posting URL runs to 141 characters and
+ * pushes every other column off screen (#3516). Older trackers, and any row a
+ * merge has not rewritten since, still carry the bare URL. Both forms must
+ * produce the SAME dedup key, which is why the extraction lives HERE, in the
+ * shared row parser, rather than inside merge-tracker alone.
+ *
+ * THE FAILURE THIS PREVENTS IS SILENT. `normalizeUrl()` (url-key.mjs) starts
+ * with `new URL(s)` and returns '' when that throws, and '' means "this row has
+ * no URL" — not "parse error". So handing it a markdown-wrapped cell does not
+ * error: the row quietly drops out of merge-tracker's exact-match dedup tier
+ * (Pass 0) and falls back to fuzzy company+role, where two genuinely distinct
+ * postings at one employer merge into one row. The damage surfaces much later,
+ * with nothing tying it back to a formatting change.
+ *
+ * The first http(s) link target wins; a cell with no link (a bare URL, `N/A`,
+ * `—`, empty) is returned verbatim, so the callers' placeholder handling and
+ * normalizeUrl()'s "no key is not a key" rule keep working unchanged.
+ *
+ * @param {string} cellValue - Raw `URL` cell from a tracker row.
+ * @returns {string} The href, or the trimmed cell when it holds no link.
+ */
+export function extractCellUrl(cellValue) {
+  const value = String(cellValue ?? '').trim();
+  if (!value) return '';
+  for (const link of parseMarkdownLinks(value)) {
+    const target = String(link.target).trim().replace(/^<|>$/g, '');
+    if (/^https?:\/\//i.test(target)) return target;
+  }
+  return value;
+}
+
+// URL cells that say "no URL" in words: the tracker's em-dash and hyphen
+// empty-cell markers and N/A.
+const URL_PLACEHOLDER_RE = /^(?:—|-|n\/a)$/i;
+
+/**
+ * Whether a URL cell names no posting: empty, or a placeholder. A reader that
+ * falls back to the row's report has to ask this rather than test the cell for
+ * truth: `—` is a truthy string, so it hides the report, and then nothing can
+ * tell the row from another with the same title.
+ *
+ * @param {string} [cell] - A URL cell, raw or through extractCellUrl().
+ * @returns {boolean}
+ */
+export function isUnsetUrlCell(cell) {
+  const value = String(cell ?? '').trim();
+  return value === '' || URL_PLACEHOLDER_RE.test(value);
+}
+
+function reportNumberFromTarget(rawTarget) {
+  const target = String(rawTarget).trim().replace(/^<|>$/g, '');
+  if (!target || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(target)) return null;
+  const pathname = target.split(/[?#]/, 1)[0];
+  const match = pathname.match(/(?:^|[\\/])reports[\\/]0*(\d+)-/i)
+    || pathname.match(/(?:^|[\\/])0*(\d+)-[^\\/]*\.md$/i);
+  if (!match) return null;
+  const num = parseInt(match[1], 10);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+/**
+ * Report links a tracker row names, with the two numbers kept apart: the one
+ * the link *points at* and the one the link *says*.
+ *
+ * `extractTrackerReportNumbers` below flattens both into one list on purpose —
+ * for a membership test ("does this row reference report N?") a mismatched link
+ * genuinely references both numbers, and collapsing them would hide the
+ * collision that `find.mjs` and `set-status.mjs` exist to surface.
+ *
+ * A caller that needs report *identity* rather than membership needs the
+ * opposite: `[5](../reports/006-globex-...md)` names one report, and it is the
+ * target, because the target is the file whose contents the row will be joined
+ * against. Treating both numbers as linked reports let salary-gap.mjs attach
+ * two different companies' advertised figures to one row (#4368 review).
+ *
+ * The label is returned alongside so the disagreement can be reported instead
+ * of silently discarded — a wrong label is a tracker typo worth fixing, and
+ * only the caller knows whether it matters.
+ *
+ * @param {string} reportCell - Report cell, markdown link or bare path.
+ * @param {string} [notesCell] - Free-form Notes cell, used when Report is empty.
+ * @returns {{target: number, label: number|null}[]} One entry per resolvable
+ *   link, in cell order. `label` is null when absent or non-numeric.
+ */
+export function extractTrackerReportLinks(reportCell, notesCell = '') {
   const value = String(reportCell ?? '').trim();
-  if (!value || value === '-' || value === '—') return scanNotesForReportNumbers(notesCell);
+  if (!value || value === '-' || value === '—') return scanNotesForReportLinks(notesCell);
 
-  const numbers = new Set();
-  const numberFromTarget = (rawTarget) => {
-    const target = String(rawTarget).trim().replace(/^<|>$/g, '');
-    if (!target || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(target)) return null;
-    const pathname = target.split(/[?#]/, 1)[0];
-    const match = pathname.match(/(?:^|[\\/])reports[\\/]0*(\d+)-/i)
-      || pathname.match(/(?:^|[\\/])0*(\d+)-[^\\/]*\.md$/i);
-    if (!match) return null;
-    const num = parseInt(match[1], 10);
-    return Number.isInteger(num) && num > 0 ? num : null;
-  };
-
+  const links = [];
   const markdownLinks = parseMarkdownLinks(value);
   for (const link of markdownLinks) {
-    const pathNum = numberFromTarget(link.target);
-    if (pathNum == null) continue;
-    const label = link.label.trim();
-    if (/^\d+$/.test(label)) {
-      const labelNum = parseInt(label, 10);
-      if (labelNum > 0) numbers.add(labelNum);
-    }
-    numbers.add(pathNum);
+    const target = reportNumberFromTarget(link.target);
+    if (target == null) continue;
+    const rawLabel = link.label.trim();
+    const labelNum = /^\d+$/.test(rawLabel) ? parseInt(rawLabel, 10) : null;
+    links.push({ target, label: labelNum != null && labelNum > 0 ? labelNum : null });
   }
 
   if (markdownLinks.length === 0) {
-    const pathNum = numberFromTarget(value);
-    if (pathNum != null) numbers.add(pathNum);
+    const target = reportNumberFromTarget(value);
+    if (target != null) links.push({ target, label: null });
   }
   // A layout with a Report column that simply has no link yet still falls back
   // to Notes, so a customized tracker behaves the same whether its Report cell
   // is absent or empty.
-  return numbers.size > 0 ? [...numbers] : scanNotesForReportNumbers(notesCell);
+  return links.length > 0 ? links : scanNotesForReportLinks(notesCell);
 }
 
 /**
- * Report numbers named by a report link inside a free-form Notes cell.
+ * Extract report IDs referenced by one tracker Report cell.
+ *
+ * Both the numeric markdown label and the local report filename are returned.
+ * Keeping both makes tracker drift visible instead of silently trusting one
+ * side of a malformed link. External URLs are ignored even when their path
+ * happens to contain a reports/ segment.
+ *
+ * @param {string} reportCell - Raw Report cell value.
+ * @returns {number[]} Unique positive report IDs in encounter order.
+ */
+export function extractTrackerReportNumbers(reportCell, notesCell = '') {
+  const numbers = new Set();
+  for (const { target, label } of extractTrackerReportLinks(reportCell, notesCell)) {
+    // Label first, then target: a mismatched link reports the number it claims
+    // before the number it points at, which is the order callers already saw.
+    if (label != null) numbers.add(label);
+    numbers.add(target);
+  }
+  return [...numbers];
+}
+
+export function linkedReportNumbers(reportCell, notesCell) {
+  // Link syntax decides the Notes fallback, not a parsed target: `[1](<missing)`
+  // is a present-but-invalid link and must not borrow a number from Notes. The
+  // label rule is parseMarkdownLinks': it ends at the first unescaped `]`.
+  if (!/\[(?:\\[\s\S]|[^\]\\])*\]\(/.test(String(reportCell ?? ''))) return extractTrackerReportNumbers(reportCell, notesCell);
+  // Reuse the tracker's canonical local-target validation. It rejects HTTP(S)
+  // and protocol-relative links, and returns both numbers on a label/target
+  // mismatch. Exactly one number therefore proves a local, self-consistent
+  // report link. A present-but-invalid link must not fall back to Notes.
+  const validated = extractTrackerReportNumbers(reportCell);
+  return validated.length === 1 ? validated : [];
+}
+
+/**
+ * Report links inside a free-form Notes cell.
  *
  * Customized trackers with no dedicated Report column embed the link in Notes
  * prose instead — the layout merge-tracker.mjs learned to read in 8668ac1, via
@@ -360,12 +854,14 @@ export function extractTrackerReportNumbers(reportCell, notesCell = '') {
  * claiming to be a report number.
  *
  * @param {string} [notesCell] - Free-form Notes cell.
- * @returns {number[]} Report numbers, or [] when the cell names none.
+ * @returns {{target: number, label: null}[]} One entry per report link found.
+ *   `label` is always null: a number in prose is not a link label.
  */
-function scanNotesForReportNumbers(notesCell) {
+function scanNotesForReportLinks(notesCell) {
   const notes = String(notesCell ?? '').trim();
   if (!notes) return [];
-  const numbers = new Set();
+  const seen = new Set();
+  const links = [];
   for (const link of parseMarkdownLinks(notes)) {
     const target = String(link.target).trim().replace(/^<|>$/g, '');
     // Absolute URLs are never a local report path, and a posting URL is the
@@ -376,9 +872,11 @@ function scanNotesForReportNumbers(notesCell) {
     const match = pathname.match(/(?:^|[\\/])reports[\\/]0*(\d+)-/i);
     if (!match) continue;
     const num = parseInt(match[1], 10);
-    if (Number.isInteger(num) && num > 0) numbers.add(num);
+    if (!Number.isInteger(num) || num <= 0 || seen.has(num)) continue;
+    seen.add(num);
+    links.push({ target: num, label: null });
   }
-  return [...numbers];
+  return links;
 }
 
 /**
@@ -455,4 +953,113 @@ export function normalizeTextKey(value, separator = '') {
     .replace(/̇/gu, '')
     .replace(/[^\p{L}\p{M}\p{N}]+/gu, separator)
     .trim();
+}
+
+/**
+ * Strip trailing punctuation and a markdown autolink wrapper from a raw
+ * `**URL:**` token. Punctuation first: `<https://…/job>,` must become the bare
+ * URL, not `https://…/job>` (angle-first leaves the `>` when a comma follows).
+ *
+ * A trailing `)` is stripped only while the token has more `)` than `(`. One
+ * that closes a `(` inside the URL is part of it: `…/eng-(remote)` must not
+ * become `…/eng-(remote`, which keys differently from the same posting's URL
+ * carried verbatim in a TSV and splits one posting into two tracker rows. The
+ * `)` of a wrapping `(see https://…/job)` has no partner and is still dropped.
+ *
+ * @param {string} token
+ * @returns {string}
+ */
+export function unwrapReportUrlToken(token) {
+  let url = String(token);
+  let depth = 0;
+  for (const ch of url) {
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+  }
+  for (;;) {
+    const last = url.at(-1);
+    if (last === ',' || last === '.' || last === ';') url = url.slice(0, -1);
+    else if (last === ')' && depth < 0) {
+      url = url.slice(0, -1);
+      depth++;
+    } else break;
+  }
+  return url.replace(/^<|>$/g, '');
+}
+
+/**
+ * The posting URL recorded in the first of `reportNumbers` whose report file in
+ * `reportsRoot` has a `**URL:**` line that `accept` takes. Lives here, not in
+ * history-ats-seeds.mjs, because liveness-core.mjs needs it and the web app
+ * loads liveness-core: it must not pull in tracker-utils.mjs and its npm
+ * dependencies, which the web install does not have.
+ */
+export function reportUrlForNumbers(reportNumbers, reportsRoot, accept) {
+  if (!reportsRoot || !existsSync(reportsRoot) || reportNumbers.length === 0) return null;
+  let filenames;
+  try { filenames = readdirSync(reportsRoot); } catch { return null; }
+  for (const reportNum of reportNumbers) {
+    const reportName = filenames.find((name) => new RegExp(`^0*${reportNum}-.*\\.md$`, 'i').test(name));
+    if (!reportName) continue;
+    let report;
+    try { report = readFileSync(join(reportsRoot, reportName), 'utf-8'); } catch { continue; }
+    const match = report.match(/\*\*URL:\*\*[ \t]*(\S+)/);
+    if (!match) continue;
+    const url = unwrapReportUrlToken(match[1]);
+    if (accept(url)) return url;
+  }
+  return null;
+}
+
+// A date in a Status cell and whatever joins it to the state: `Applied 2026-01-02`,
+// `Applied - 2026-01-02`, `Applied: 2026-01-02`, `Applied (2026-01-02)`,
+// `Applied on 2026-01-02`. Group 1 is the text after it.
+const STATUS_DATE_RE = /\s*(?:[-–—,:/(]\s*)?(?:\bon\s+)?\d{4}-\d{2}-\d{2}\)?(.*)$/i;
+// The same date written ahead of the state: `2026-01-02 Applied`, or in
+// parentheses, `(2026-01-02) Applied`. Group 1 or group 2 is the date.
+const LEADING_STATUS_DATE_RE = /^(?:\((\d{4}-\d{2}-\d{2})\)|(\d{4}-\d{2}-\d{2})\b)[\s,:–—-]*/;
+
+/** A Status cell without its bold or a leading date. */
+function withoutBoldOrLeadingDate(input) {
+  return String(input ?? '').replace(/\*\*/g, '').trim().replace(LEADING_STATUS_DATE_RE, '');
+}
+
+/**
+ * A raw Status cell without the decoration legacy trackers carry: markdown
+ * bold and a date (`**Applied**`, `Applied 2026-01-02`, `Applied (2026-01-02)`).
+ * What is left is the spelling states.yml resolves, a label or an alias,
+ * unchanged.
+ *
+ * The read side resolves a cell through this (resolveCanonicalStateId()), so a
+ * writer that copies a cell must strip it the same way. Otherwise it writes a
+ * value its own readers ranked as a known state but that
+ * resolveCanonicalState() reads as unknown.
+ *
+ * @param {*} input - Raw status cell from applications.md.
+ * @returns {string}
+ */
+export function stripStatusDecoration(input) {
+  return withoutBoldOrLeadingDate(input).replace(STATUS_DATE_RE, '').trim();
+}
+
+/**
+ * What a Status cell says after its date (`Applied 2026-01-02 via referral`).
+ * It is no part of any state, so a writer that strips the date has to put it
+ * somewhere else. Empty when the cell has no date, or nothing after one.
+ *
+ * @param {*} input - Raw status cell from applications.md.
+ * @returns {string}
+ */
+export function statusTextAfterDate(input) {
+  return withoutBoldOrLeadingDate(input).match(STATUS_DATE_RE)?.[1].trim() ?? '';
+}
+
+/** Not checked as a real calendar day. That is the caller's job. */
+export function statusDateInCell(input) {
+  const raw = String(input ?? '').replace(/\*\*/g, '').trim();
+  const leading = raw.match(LEADING_STATUS_DATE_RE);
+  if (leading) return leading[1] ?? leading[2];
+  const matched = withoutBoldOrLeadingDate(input).match(STATUS_DATE_RE);
+  const date = matched?.[0].match(/\d{4}-\d{2}-\d{2}/);
+  return date ? date[0] : '';
 }

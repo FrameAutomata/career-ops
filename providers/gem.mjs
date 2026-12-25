@@ -18,10 +18,12 @@
 // browser session (page referer for a real job matched this exact shape),
 // not just inferred from field naming.
 
-import { decodeEntities } from './_html-entities.mjs';
+import { htmlToText as sharedHtmlToText } from './_html-to-text.mjs';
+import { countryNameFromIso, hasWholeWord as containsWholeWord } from './_country.mjs';
+import { safeEncodeURIComponent } from './_safe-url.mjs';
 
 const GEM_API_URL = 'https://jobs.gem.com/api/public/graphql/batch';
-const ALLOWED_GEM_HOSTS = new Set(['jobs.gem.com']);
+const ALLOWED_GEM_HOSTS = new Set(['jobs.gem.com', 'api.gem.com']);
 
 const JOB_BOARD_LIST_QUERY = `query JobBoardList($boardId: String!) {
   oatsExternalJobPostings(boardId: $boardId) {
@@ -79,11 +81,21 @@ function toEpochMsFromSeconds(value) {
   return Number.isFinite(n) && n > 0 ? n * 1000 : undefined;
 }
 
-// Same tag-strip + entity-decode convention as the other scraping providers
-// (deutschebahn.mjs, hecklerkoch.mjs, etc.) that get raw HTML back.
+// REST uses ISO timestamps (`first_published_at`); keep invalid/missing dates
+// as an omitted field so recency filters do not mistake them for epoch zero.
+function toEpochMs(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+  const parsed = typeof value === 'number' ? value * 1000 : Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+// The shared providers/_html-to-text.mjs pipeline: strip real markup, then
+// decode, then strip whatever the decode revealed. Decoding first turned an
+// escaped "&lt;" in prose into a tag opener, and the strip then deleted
+// everything up to the next ">" — the rest of the paragraph, visa wording
+// included.
 function htmlToText(html) {
-  if (typeof html !== 'string' || !html) return '';
-  return decodeEntities(html.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+  return sharedHtmlToText(html);
 }
 
 // Concatenate intro + body + outro in page order, then append compensationHtml
@@ -111,14 +123,17 @@ function assertGemUrl(url) {
     throw new Error(`gem: invalid URL: ${url}`);
   }
   if (parsed.protocol !== 'https:') throw new Error(`gem: URL must use HTTPS: ${url}`);
+  if (parsed.username || parsed.password || parsed.port) {
+    throw new Error(`gem: URL must not specify credentials or a custom port: ${url}`);
+  }
   if (!ALLOWED_GEM_HOSTS.has(parsed.hostname))
     throw new Error(`gem: untrusted hostname "${parsed.hostname}" — must be one of: ${[...ALLOWED_GEM_HOSTS].join(', ')}`);
   return url;
 }
 
-/** @param {import('./_types.js').PortalEntry} entry */
-function resolveBoardId(entry) {
-  const raw = typeof entry.careers_url === 'string' ? entry.careers_url : '';
+/** Resolve an explicitly pinned URL for Gem's documented REST job-board API. */
+function resolveRestApiUrl(entry) {
+  const raw = typeof entry?.api === 'string' ? entry.api.trim() : '';
   if (!raw) return null;
   let parsed;
   try {
@@ -126,15 +141,58 @@ function resolveBoardId(entry) {
   } catch {
     return null;
   }
-  if (parsed.hostname !== 'jobs.gem.com') return null;
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'api.gem.com') return null;
+  if (parsed.username || parsed.password || parsed.port) return null;
+  if (!/^\/job_board\/v0\/[^/?#]+\/job_posts\/?$/.test(parsed.pathname)) return null;
+  return parsed;
+}
+
+/** @param {import('./_types.js').PortalEntry} entry */
+function resolveBoardId(entry) {
+  const raw = typeof entry?.careers_url === 'string' ? entry.careers_url.trim() : '';
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'jobs.gem.com') return null;
+  if (parsed.username || parsed.password || parsed.port) return null;
   const match = parsed.pathname.match(/^\/([^/?#]+)/);
   return match ? match[1] : null;
 }
 
-/** @param {any} loc */
+// Canonical REST posting shape is exactly `/{vanity_path}/{id}` (see the
+// confirmed live example `jobs.gem.com/gem/4965519002`). Without this, any
+// HTTPS jobs.gem.com URL — including non-posting pages like `/login` — is
+// accepted as a job. The id segment isn't always numeric: the public Gem
+// REST board also returns opaque, nonnumeric canonical ids, so this only
+// requires exactly two nonempty path segments rather than a digit-only id.
+const GEM_POSTING_PATH_RE = /^\/[^/?#]+\/[^/?#]+\/?$/;
+
+/**
+ * Whole-word, case-insensitive containment (same check as ashby's, breezy's
+ * and recruitee's containsWholeWord).
+ * @param {string} text
+ * @param {string} word
+ */
+
+
+/**
+ * Location name plus the country behind `isoCountry` when the name doesn't
+ * already say it. Gem sends the country only as an ISO code ("USA", "GBR"),
+ * which location_filter can't match, so "London" or "Remote, US" never showed
+ * the country a block/allow list names — the same gap fixed for ashby,
+ * breezy and recruitee.
+ * @param {any} loc
+ */
 function formatLocation(loc) {
   const parts = [];
-  if (typeof loc?.name === 'string' && loc.name.trim()) parts.push(loc.name.trim());
+  let place = typeof loc?.name === 'string' ? loc.name.trim() : '';
+  const country = countryNameFromIso(loc?.isoCountry);
+  if (country && !containsWholeWord(place, country)) place = place ? `${place}, ${country}` : country;
+  if (place) parts.push(place);
   if (loc?.isRemote) parts.push('Remote');
   return parts.join(' · ');
 }
@@ -144,13 +202,24 @@ export default {
   id: 'gem',
 
   detect(entry) {
+    const restApiUrl = resolveRestApiUrl(entry);
+    if (restApiUrl) return { url: restApiUrl.href };
     const boardId = resolveBoardId(entry);
     return boardId ? { url: `${GEM_API_URL}?board=${boardId}` } : null;
   },
 
   async fetch(entry, ctx) {
+    // Gem documents this unauthenticated REST surface for custom career pages.
+    // Keep the existing GraphQL path for jobs.gem.com SPA boards, while
+    // allowing operators to pin a verified REST URL from a captured page.
+    const restApiUrl = resolveRestApiUrl(entry);
+    if (restApiUrl) {
+      assertGemUrl(restApiUrl.href);
+      const json = /** @type {any} */ (await ctx.fetchJson(restApiUrl.href, { redirect: 'error' }));
+      return parseRestResponse(json, entry?.name);
+    }
     const boardId = resolveBoardId(entry);
-    if (!boardId) throw new Error(`gem: cannot derive board id for ${entry.name}`);
+    if (!boardId) throw new Error(`gem: cannot derive board id for ${entry?.name}`);
     assertGemUrl(GEM_API_URL);
 
     const body = JSON.stringify([
@@ -172,7 +241,17 @@ export default {
     const postings = listResult?.data?.oatsExternalJobPostings?.jobPostings;
     if (!Array.isArray(postings)) return [];
 
-    const validPostings = postings.filter(/** @param {any} p */ p => p.extId && p.title);
+    const validPostings = [];
+    for (const p of postings) {
+      if (!p || typeof p !== 'object') continue;
+      const extId = typeof p.extId === 'string'
+        ? p.extId.trim()
+        : (typeof p.extId === 'number' && Number.isFinite(p.extId) ? String(p.extId) : '');
+      const title = typeof p.title === 'string' ? p.title.trim() : '';
+      const encodedExtId = extId ? safeEncodeURIComponent(extId) : null;
+      if (!extId || !encodedExtId || !title) continue;
+      validPostings.push({ posting: p, extId, encodedExtId, title });
+    }
 
     // Enrichment, not core data — postedAt/description matter but their
     // absence shouldn't fail the whole board. One extra batched POST (one
@@ -182,9 +261,9 @@ export default {
     if (validPostings.length > 0) {
       try {
         const detailBody = JSON.stringify(
-          validPostings.map(/** @param {any} p */ p => ({
+          validPostings.map(({ extId }) => ({
             operationName: 'ExternalJobPostingQuery',
-            variables: { boardId, extId: p.extId },
+            variables: { boardId, extId },
             query: JOB_DETAIL_QUERY,
           }))
         );
@@ -195,11 +274,14 @@ export default {
           redirect: 'error',
         }));
         if (Array.isArray(detailJson)) {
-          for (const entry of detailJson) {
-            const posting = entry?.data?.oatsExternalJobPosting;
-            if (posting?.extId) {
-              postedAtByExtId.set(posting.extId, toEpochMsFromSeconds(posting.firstPublishedTsSec));
-              descriptionByExtId.set(posting.extId, buildJobDescriptionText(posting));
+          for (const detailItem of detailJson) {
+            const posting = detailItem?.data?.oatsExternalJobPosting;
+            const detailId = typeof posting?.extId === 'string'
+              ? posting.extId.trim()
+              : (typeof posting?.extId === 'number' && Number.isFinite(posting.extId) ? String(posting.extId) : '');
+            if (detailId) {
+              postedAtByExtId.set(detailId, toEpochMsFromSeconds(posting.firstPublishedTsSec));
+              descriptionByExtId.set(detailId, buildJobDescriptionText(posting));
             }
           }
         }
@@ -209,13 +291,70 @@ export default {
       }
     }
 
-    return validPostings.map(/** @param {any} p */ p => ({
-      title: p.title || '',
-      url: `https://jobs.gem.com/${boardId}/${p.extId}`,
-      company: entry.name,
+    return validPostings.map(({ posting: p, extId, encodedExtId, title }) => ({
+      title,
+      url: `https://jobs.gem.com/${boardId}/${encodedExtId}`,
+      company: entry?.name,
       location: Array.isArray(p.locations) ? [...new Set(p.locations.map(formatLocation).filter(Boolean))].join(' · ') : '',
-      description: descriptionByExtId.get(p.extId) || '',
-      postedAt: postedAtByExtId.get(p.extId),
+      description: descriptionByExtId.get(extId) || '',
+      postedAt: postedAtByExtId.get(extId),
     }));
   },
 };
+
+/**
+ * Extract the row array from Gem's documented GET response. The endpoint has
+ * appeared both as a bare array and wrapped in `job_posts`; accepting both
+ * keeps the provider tolerant. `[]`/`{}`/`null` are legitimately contentless
+ * (an empty board), so they resolve to no rows — but any OTHER nonempty
+ * object shape is undocumented and gets rejected loudly rather than silently
+ * read as "zero jobs," which would make a changed Gem response look like an
+ * empty board and drop every posting without a trace.
+ * @param {any} json
+ */
+function extractRestRows(json) {
+  if (Array.isArray(json)) return json;
+  if (json === null || json === undefined) return [];
+  if (typeof json === 'object') {
+    if (Array.isArray(json.job_posts)) return json.job_posts;
+    if (Object.keys(json).length === 0) return [];
+    throw new Error(
+      `gem: unsupported REST response envelope — expected an array or {job_posts: [...]}, got an object with keys: ${Object.keys(json).join(', ')}`
+    );
+  }
+  throw new Error(`gem: unsupported REST response envelope — expected an array or {job_posts: [...]}, got ${typeof json}`);
+}
+
+/**
+ * Parse Gem's documented GET response.
+ * @param {any} json
+ * @param {string} companyName
+ */
+export function parseRestResponse(json, companyName) {
+  const rows = extractRestRows(json);
+  return rows.filter(j => j && typeof j.title === 'string' && j.title.trim() && typeof j.absolute_url === 'string')
+    .map(j => {
+      let url;
+      try {
+        const parsed = new URL(j.absolute_url);
+        if (parsed.protocol !== 'https:' || parsed.hostname !== 'jobs.gem.com'
+            || parsed.username || parsed.password || parsed.port
+            || !GEM_POSTING_PATH_RE.test(parsed.pathname)) return null;
+        url = parsed.href;
+      } catch {
+        return null;
+      }
+      const description = typeof j.content_plain === 'string' && j.content_plain.trim()
+        ? j.content_plain.trim()
+        : htmlToText(j.content);
+      const postedAt = toEpochMs(j.first_published_at);
+      return {
+        title: j.title.trim(),
+        url,
+        company: companyName,
+        location: formatLocation(j.location),
+        ...(description ? { description } : {}),
+        ...(postedAt ? { postedAt } : {}),
+      };
+    }).filter(Boolean);
+}

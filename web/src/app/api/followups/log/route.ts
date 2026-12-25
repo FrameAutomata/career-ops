@@ -2,7 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { atomicWrite } from "@/lib/core/safe-write";
 import { CHANNELS, isRealISODate, localISODate } from "@/lib/followups";
+import { parseFollowupId } from "@/lib/followup-id.mjs";
 import { followupsLogPath, withFollowupsWrite, followupsWriteError } from "@/lib/followups-server";
+import { readJsonObject } from "@/lib/json-body";
+import { findFollowupLine, isDisplayedFollowup } from "@/lib/displayed-followup.mjs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,7 +30,7 @@ function cell(v: unknown, max?: number): string {
 const TABLE_HEADER = "| num | appNum | date | company | role | channel | contact | notes |\n|---|---|---|---|---|---|---|---|\n";
 
 export async function POST(req: Request) {
-  let body: {
+  const body = await readJsonObject<{
     appNum?: string | number;
     num?: string | number; // legacy alias for appNum (old home-card payload)
     company?: string;
@@ -37,15 +40,11 @@ export async function POST(req: Request) {
     contact?: string;
     notes?: string;
     note?: string; // legacy alias for notes
-  };
-  try {
-    body = (await req.json()) as typeof body;
-  } catch {
-    return Response.json({ error: "bad json" }, { status: 400 });
-  }
+  }>(req);
+  if (!body) return Response.json({ error: "bad json" }, { status: 400 });
 
-  const appNum = Number.parseInt(String(body.appNum ?? body.num ?? ""), 10);
-  if (!Number.isInteger(appNum) || appNum < 0) {
+  const appNum = parseFollowupId(body.appNum ?? body.num);
+  if (appNum === null) {
     return Response.json({ error: "appNum (application #) required" }, { status: 400 });
   }
   const company = cell(body.company, 80);
@@ -54,9 +53,18 @@ export async function POST(req: Request) {
   // Default to the LOCAL day (local-first app — server clock is the user's
   // clock); validate as a REAL calendar date, not just the shape: one
   // impossible date (2026-13-45) in the log would crash the cadence engine.
+  // FIX #7782: type-check before .trim(): a non-string (number, boolean, object,
+  // array) would otherwise throw a TypeError and surface as a 500.
+  if (body.date != null && typeof body.date !== "string") {
+    return Response.json({ error: "date must be a string" }, { status: 400 });
+  }
   const date = (body.date ?? localISODate()).trim();
   if (!isRealISODate(date)) {
     return Response.json({ error: "date must be a real calendar date (YYYY-MM-DD)" }, { status: 400 });
+  }
+  // FIX #7782: same guard for channel.
+  if (body.channel != null && typeof body.channel !== "string") {
+    return Response.json({ error: "channel must be a string" }, { status: 400 });
   }
   const rawChannel = (body.channel ?? "Other").trim();
   const channel = CHANNELS.find((c) => c.toLowerCase() === rawChannel.toLowerCase());
@@ -69,7 +77,7 @@ export async function POST(req: Request) {
 
   const file = followupsLogPath();
   try {
-    return await withFollowupsWrite(() => {
+    return await withFollowupsWrite(file, () => {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       let existing = "";
       if (fs.existsSync(file)) existing = fs.readFileSync(file, "utf8");
@@ -109,26 +117,27 @@ export async function POST(req: Request) {
 // byte of the file (header, other rows, legacy bullets) is preserved. Legacy
 // bullets carry no num and cannot be deleted here.
 export async function DELETE(req: Request) {
-  let body: { num?: string | number };
-  try {
-    body = (await req.json()) as { num?: string | number };
-  } catch {
-    return Response.json({ error: "bad json" }, { status: 400 });
+  const body = await readJsonObject<{ num?: string | number; expectFollowup?: unknown }>(req);
+  if (!body) return Response.json({ error: "bad json" }, { status: 400 });
+  const num = parseFollowupId(body.num);
+  if (num === null) return Response.json({ error: "num required" }, { status: 400 });
+  // The follow-up the page DISPLAYS. Optional, so an existing caller keeps
+  // working, but an unusable value is a 400 rather than a silently dropped guard.
+  const shown = body.expectFollowup;
+  if (shown !== undefined && !isDisplayedFollowup(shown)) {
+    return Response.json({ error: "expectFollowup must be the displayed follow-up" }, { status: 400 });
   }
-  const num = Number.parseInt(String(body.num ?? ""), 10);
-  if (!Number.isInteger(num) || num <= 0) return Response.json({ error: "num required" }, { status: 400 });
 
   const file = followupsLogPath();
   if (!fs.existsSync(file)) return Response.json({ error: "no follow-up log" }, { status: 404 });
   try {
-    return await withFollowupsWrite(() => {
+    return await withFollowupsWrite(file, () => {
       const lines = fs.readFileSync(file, "utf8").split("\n");
-      const idx = lines.findIndex((line) => {
-        if (!line.startsWith("|")) return false;
-        const first = line.split("|")[1]?.trim() ?? "";
-        return Number.parseInt(first, 10) === num && /^\d+$/.test(first);
-      });
-      if (idx === -1) return Response.json({ error: `follow-up #${num} not found` }, { status: 404 });
+      const idx = findFollowupLine(lines, num, shown);
+      if (idx === "moved") {
+        return Response.json({ error: "this entry changed since the page loaded. Check the history and choose again.", code: "row-changed" }, { status: 409 });
+      }
+      if (idx === "gone") return Response.json({ error: `follow-up #${num} not found` }, { status: 404 });
       lines.splice(idx, 1);
       atomicWrite(file, lines.join("\n"));
       return Response.json({ ok: true, num });
