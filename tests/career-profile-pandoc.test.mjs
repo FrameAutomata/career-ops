@@ -129,7 +129,7 @@ test('a plain cv.md keeps its `--` text and the ids built from it', () => {
     ['experiences-f83e4cb2127e', 'Set up experiment tracking with MLflow and model versioning'],
   ]);
   assert.deepEqual(pairs(profile.projects), [
-    ['projects-5c63388045a0', 'FraudShield: (Open Source) -- Real-time fraud detection framework. Kafka Streams + feature store + model serving. 500+ GitHub stars'],
-    ['projects-bfea90cdfc3f', 'LLM Eval Toolkit: (Open Source) -- Evaluation framework for LLM applications. Supports custom metrics, regression testing, CI integration'],
+    ['projects-5c63388045a0', 'FraudShield (Open Source) -- Real-time fraud detection framework. Kafka Streams + feature store + model serving. 500+ GitHub stars'],
+    ['projects-bfea90cdfc3f', 'LLM Eval Toolkit (Open Source) -- Evaluation framework for LLM applications. Supports custom metrics, regression testing, CI integration'],
   ]);
 });

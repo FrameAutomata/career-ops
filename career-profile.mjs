@@ -156,14 +156,21 @@ function parseCv(text, source) {
   // Indentation of the bullet that opened the current entry, so a deeper
   // sub-bullet stays a fact of it instead of opening an entry of its own.
   let entityIndent = 0;
-  const addFact = (collection, value, line) => {
+  // The text to store for each fact and entry. Ids and duplicate keys are built
+  // from an older spelling (`**Led** a team` as `Led: a team`), and saved
+  // selections name facts by id, so items carry that spelling until every id is
+  // set and take their stored text last.
+  const storedText = new Map();
+  const addFact = (collection, value, line, text = value) => {
     const fact = { id: stableId(collection, value, source, entity?.label ?? ''), text: value,
       evidence: { source, line, quote: lines[line - 1].trim() }, review_status: 'needs_review' };
+    storedText.set(fact, text);
     if (collection === 'summary' || collection === 'certifications' || collection === 'skills') result[collection].push(fact);
     else if (entity) entity.facts.push(fact);
     else {
       entity = { id: stableId(collection, `entry:${value}`, `${source}:${line}`), label: value,
         evidence: { source, line, quote: lines[line - 1].trim() }, facts: [] };
+      storedText.set(entity, text);
       result[collection].push(entity);
     }
   };
@@ -221,7 +228,15 @@ function parseCv(text, source) {
     const wholeBold = unbulleted.match(/^\*\*((?:(?!\*\*).)+)\*\*$/);
     const value = (wholeBold ? wholeBold[1] : unbulleted.replace(/^\*\*(.+?):?\*\*:?\s*/, '$1: ')).trim();
     if (!value) return;
-    if (section === 'summary') addFact(section, value, lineNo);
+    // Only a colon inside or right after the leading bold span makes it a label.
+    // Any other leading bold span (`**Led** a team`, `**BSc Physics**, TU
+    // Berlin`) is emphasis: the markers come off and the rest stays as written.
+    // A code span is copied as it is, since `src/**/*.ts` is a path, not bold.
+    // A line of empty spans (`** ** ** **`) keeps `value`, as empty text is invalid.
+    const boldLabel = /^\*\*(?:(?!\*\*).)+(?::\*\*|\*\*:)/.test(unbulleted);
+    const text = wholeBold || !unbulleted.startsWith('**') ? value
+      : (boldLabel ? value : unbulleted).replace(/(`[^`]*`)|\*\*(.+?)\*\*/g, (_, code, bold) => code ?? bold).trim() || value;
+    if (section === 'summary') addFact(section, value, lineNo, text);
     else if (section === 'skills') {
       // `**Category:** a, b` lists skills under a label. Each skill is its own
       // fact, so the label is dropped rather than glued to the first one, and a
@@ -241,7 +256,7 @@ function parseCv(text, source) {
       const levelled = labelled ? levelLabelledSkill(labelled[1], payload) : null;
       if (levelled) addFact(section, levelled, lineNo);
       else for (const skill of splitSkills(payload)) addFact(section, skill, lineNo);
-    } else if (section === 'certifications') addFact(section, value, lineNo);
+    } else if (section === 'certifications') addFact(section, value, lineNo, text);
     else if (['experiences', 'projects', 'education'].includes(section)) {
       const isBullet = BULLET.test(raw);
       const indent = columns(raw);
@@ -252,10 +267,11 @@ function parseCv(text, source) {
       const attach = isBullet
         ? entity && (entityOrigin !== 'bullet' || indent > entityIndent)
         : entity && entityOrigin === 'heading';
-      if (attach) addFact(section, value, lineNo);
+      if (attach) addFact(section, value, lineNo, text);
       else {
         entity = { id: stableId(section, value, source), label: value,
           evidence: { source, line: lineNo, quote: raw.trim() }, facts: [] };
+        storedText.set(entity, text);
         result[section].push(entity);
         entityOrigin = isBullet ? 'bullet' : 'line';
         entityIndent = indent;
@@ -300,6 +316,7 @@ function parseCv(text, source) {
     }
     result[key] = uniqueEntries;
   }
+  for (const [item, text] of storedText) item['label' in item ? 'label' : 'text'] = text;
   return result;
 }
 
