@@ -552,6 +552,12 @@ const needsLocationBoundary = (cp) => LOCATION_WORD_CP.test(cp ?? '') && !UNSPAC
 // are matched against the original-case location (#6605).
 const foldLocationWhitespace = (s) => s.replace(/\s+/g, ' ');
 
+// visa_filter and country_eligibility_filter fold the spaces inside a line only:
+// Lever and Ashby descriptions keep U+00A0, so "visa\u00a0sponsorship" missed
+// "visa sponsorship". A line break stays, because it separates answers: folded,
+// "Remote: No\nVisa sponsorship: Yes" would read as "no visa sponsorship".
+const foldLineSpaces = (s) => s.replace(/[^\S\r\n\u2028\u2029]+/g, ' ');
+
 function compileLocationKeyword(keyword) {
   const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const codePoints = [...keyword];
@@ -1437,7 +1443,7 @@ export function buildCountryEligibilityFilter(countryEligibilityFilter, candidat
   if (!countryEligibilityFilter) return () => true;
 
   const candidateCountryLower = typeof candidateCountry === 'string'
-    ? candidateCountry.toLowerCase().trim()
+    ? foldLineSpaces(candidateCountry).toLowerCase().trim()
     : '';
 
   // A "US-based candidates only" restriction can never legitimately exclude
@@ -1447,12 +1453,12 @@ export function buildCountryEligibilityFilter(countryEligibilityFilter, candidat
   // states").
   if (candidateCountryLower === 'united states') return () => true;
 
-  const exclusionary = normalizeKeywordList(countryEligibilityFilter.exclusionary);
-  const inclusive = normalizeKeywordList(countryEligibilityFilter.inclusive);
+  const exclusionary = normalizeKeywordList(countryEligibilityFilter.exclusionary).map(foldLineSpaces);
+  const inclusive = normalizeKeywordList(countryEligibilityFilter.inclusive).map(foldLineSpaces);
 
   return (description) => {
     if (typeof description !== 'string' || description.trim() === '') return true;
-    const lower = description.toLowerCase();
+    const lower = foldLineSpaces(description).toLowerCase();
 
     if (exclusionary.length === 0) return true;
     if (!exclusionary.some(k => lower.includes(k))) return true;
@@ -1689,10 +1695,10 @@ function foldApostrophes(text) {
 export function buildVisaFilter(visaFilter) {
   if (!visaFilter || visaFilter.enabled === false) return () => true;
   const positive = (visaFilter.positive != null
-    ? normalizeKeywordList(visaFilter.positive)
+    ? normalizeKeywordList(visaFilter.positive).map(foldLineSpaces)
     : DEFAULT_VISA_POSITIVE.slice()).map(foldApostrophes);
   const negative = (visaFilter.negative != null
-    ? normalizeKeywordList(visaFilter.negative)
+    ? normalizeKeywordList(visaFilter.negative).map(foldLineSpaces)
     : DEFAULT_VISA_NEGATIVE.slice()).map(foldApostrophes);
   const requireMention = visaFilter.require_mention === true;
   const locationPass = compileLocationKeywordList(visaFilter.location_pass);
@@ -1709,7 +1715,7 @@ export function buildVisaFilter(visaFilter) {
   return (description, location) => {
     const hasText = typeof description === 'string' && description.trim() !== '';
     if (!hasText) return !requireMention || inPassLocation(location);
-    const lower = foldApostrophes(description.toLowerCase());
+    const lower = foldApostrophes(foldLineSpaces(description).toLowerCase());
     if (negative.length > 0 && negative.some(k => lower.includes(k))) return false;
     if (!requireMention) return true;
     if (positive.length === 0) return true;
